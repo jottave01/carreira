@@ -10,14 +10,26 @@ type ClientEnvKey =
 let cachedClient: SupabaseClient | null = null;
 let checkedEnv = false;
 
-function readClientEnv(key: ClientEnvKey): string {
+function readStaticMetaEnv(key: ClientEnvKey): string {
   try {
-    const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
-    const fromMeta = (metaEnv?.[key] ?? '').trim();
-    if (fromMeta) return fromMeta;
+    switch (key) {
+      case 'VITE_ONLINE_MODE':
+        return String(import.meta.env?.VITE_ONLINE_MODE ?? '').trim();
+      case 'VITE_SUPABASE_URL':
+        return String(import.meta.env?.VITE_SUPABASE_URL ?? '').trim();
+      case 'VITE_SUPABASE_ANON_KEY':
+        return String(import.meta.env?.VITE_SUPABASE_ANON_KEY ?? '').trim();
+      case 'VITE_SUPABASE_PUBLISHABLE_KEY':
+        return String(import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY ?? '').trim();
+    }
   } catch {
-    // ignore import.meta access errors outside Vite
+    return '';
   }
+}
+
+function readClientEnv(key: ClientEnvKey): string {
+  const fromMeta = readStaticMetaEnv(key);
+  if (fromMeta) return fromMeta;
   try {
     const procEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } })
       .process?.env;

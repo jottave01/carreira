@@ -6,6 +6,7 @@ import {
   signInWithEmailPassword,
   validateLoginCredentials,
 } from '../../services/authService';
+import { isOnlineMode } from '../../services/supabaseClient';
 import { MOTION_DURATIONS, MOTION_EASINGS } from '../../motion/tokens';
 import maracanaCristoHeroImg from '../../assets/images/maracana_flamengo_cristo_aerial_1796091912371.jpg';
 
@@ -95,6 +96,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             SÉRIE A 2026
           </span>
         </div>
+
+        <span
+          data-testid="connection-status-pill"
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-bold border whitespace-nowrap ${
+            isOnlineMode()
+              ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+              : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+          }`}
+        >
+          <span
+            className={`w-2 h-2 rounded-full ${
+              isOnlineMode() ? 'bg-emerald-400' : 'bg-amber-400'
+            }`}
+          />
+          <span>
+            {isOnlineMode() ? 'Online · Supabase' : 'Offline · Configure VITE_* na Vercel'}
+          </span>
+        </span>
       </header>
 
       {/* Main Split Stage: Left Brand Identity + Right Email/Password Login Form */}

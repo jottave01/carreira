@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useCareer } from '../../store/CareerContext';
+import { isOnlineMode } from '../../services/supabaseClient';
 import { PWAInstallButton } from '../ui/PWAInstallButton';
 import { MOTION_DURATIONS, MOTION_EASINGS } from '../../motion/tokens';
 import { BRASILEIRAO_TROPHY_ICON, MARACANA_CRISTO_HERO_IMG } from './LoginScreen';
@@ -124,7 +125,24 @@ export const EntryScreen: React.FC<{
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <span
+            data-testid="connection-status-pill"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-bold border whitespace-nowrap ${
+              isOnlineMode()
+                ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isOnlineMode() ? 'bg-emerald-400' : 'bg-amber-400'
+              }`}
+            />
+            <span>
+              {isOnlineMode() ? 'Online · Supabase' : 'Offline · Configure VITE_* na Vercel'}
+            </span>
+          </span>
           {authEmail && (
             <span className="hidden md:inline text-xs text-white/75 truncate max-w-[220px]">
               {authEmail}
