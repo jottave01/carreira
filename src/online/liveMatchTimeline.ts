@@ -171,13 +171,23 @@ export function computeClockDerivedPlayhead(
     Math.min(1, (elapsedMs - found.startMs) / Math.max(1, found.durationMs))
   );
 
+  const baseMin = found.minuto + found.segundo / 60;
+  const maxSameMin = found.minuto + 59 / 60;
+  const nextEntry = entries[found.index + 1];
+  const capMin =
+    nextEntry && nextEntry.minuto === found.minuto
+      ? Math.min(maxSameMin, nextEntry.minuto + nextEntry.segundo / 60)
+      : maxSameMin;
+  const interpolatedMin =
+    baseMin + progress * Math.max(0, Math.min(0.15, capMin - baseMin));
+
   return {
     index: found.index,
     progress,
     halftimeSecondsLeft: null,
     halftimeTriggered: halftimeEndMs !== null ? elapsedMs >= halftimeEndMs : false,
     isFinished: false,
-    currentMinute: found.minuto + found.segundo / 60 + progress * 0.22,
+    currentMinute: Math.min(maxSameMin, interpolatedMin),
   };
 }
 

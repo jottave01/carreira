@@ -3,12 +3,23 @@ import {
   GameModel,
   LivePosture,
   MatchEvent,
+  MatchPlaySubType,
   PitchCoord,
   Player,
   Position,
   PositionGroup,
 } from '../types/domain';
-import { FORMATIONS } from './formations';
+import { FORMATIONS, getEffectiveOverallInSlot } from './formations';
+import { getLiveEventDurationMs } from './liveStats';
+import { isAdministrativeEvent } from './matchEvents';
+import {
+  computeDefensiveRoleMovement,
+  computeOffensiveRoleMovement,
+  computeTacticalCompetencies,
+  enforceFormationStructureAndSpacing,
+  getStrategyMovementProfile,
+  selectPressingAndCoverSlots,
+} from './pitchTacticalAI';
 
 export type ActorState =
   | 'idle'
@@ -79,6 +90,9 @@ export type PlaySubType =
   | 'shot_saved_rebound'
   | 'shot_post_ricochet'
   | 'shot_off_target'
+  | 'shot_blocked'
+  | 'defensive_action'
+  | 'gk_action'
   | 'corner_kick'
   | 'free_kick_foul'
   | 'throw_in'
@@ -91,6 +105,7 @@ export type PlaySubType =
   | 'substitution'
   | 'injury'
   | 'tactic_change'
+  | 'swap_positions'
   | 'added_time';
 
 export type PlayPhase = 'bridge' | 'prepare' | 'execute' | 'recover';
@@ -109,6 +124,16 @@ export interface PitchActorState {
   slotLabel: string;
   subbedIn: boolean;
   isGk: boolean;
+  // Individual football attributes driving speed, acceleration, agility, GK & awareness
+  ritmo: number;
+  passe: number;
+  drible: number;
+  finalizacao: number;
+  defesa: number;
+  fisico: number;
+  goleiro: number;
+  overall: number;
+  slotCompatibility: number; // effective overall in current tactical slot
   // Kinematics in unified 0..100 pitch space
   x: number;
   y: number;
@@ -120,7 +145,7 @@ export interface PitchActorState {
   stridePhase: number;
   speedNorm: number; // 0..1
   state: ActorState;
-  stamina: number; // 0..100 visual stamina estimate
+  stamina: number; // 0..100
   isSentOff: boolean;
   hasYellow: boolean;
   isActivePrimary: boolean;
@@ -135,11 +160,11 @@ export interface PitchActorState {
 export interface PitchBallState {
   x: number;
   y: number;
-  z: number; // height in pitch-scale units (0 = ground, ~14 = high loft)
+  z: number; // height in pitch-scale units
   vx: number;
   vy: number;
   vz: number;
-  spin: number; // accumulated visual roll/spin radians
+  spin: number;
   state: BallState;
   trail: Array<{ x: number; y: number; z: number; alpha: number }>;
   bounceRipple: { x: number; y: number; life: number } | null;
@@ -158,29 +183,29 @@ export interface ChoreographedPlay {
   eventId: string;
   event: MatchEvent;
   subType: PlaySubType;
+  rawSubType?: MatchPlaySubType;
   bridgeOrigin: PitchCoord;
-  releaseOrigin: PitchCoord | null; // locked at exact moment of kick contact
+  releaseOrigin: PitchCoord | null;
   bridgeNeeded: boolean;
   bridgeEnd: number;
   prepEnd: number;
   execEnd: number;
-  // Derived ballistic curve parameters
-  curveSign: number; // -1, 0, +1
-  curveMagnitude: number; // lateral bend in pitch units
-  peakHeight: number; // peak z in pitch units
+  curveSign: number;
+  curveMagnitude: number;
+  peakHeight: number;
   reboundTarget: PitchCoord | null;
-  // Pre-resolved actors (slot indices 0..10)
   primarySide: 'home' | 'away' | 'neutral';
   primarySlot: number;
   secondarySide: 'home' | 'away' | 'neutral';
   secondarySlot: number;
-  defenderSlot: number; // closest opposing marker/tackler
+  defenderSlot: number;
   isCounterAttack: boolean;
   isSetPiece: boolean;
   isDangerousFreeKick: boolean;
-  wallSize: number; // 0..4 dynamically computed from distance & angle to goal
-  cornerSpot: PitchCoord | null; // exact corner quadrant arc coordinate
-  goalNetSide: 'home' | 'away' | null; // which goal net ripples
+  wallSize: number;
+  cornerSpot: PitchCoord | null;
+  cornerVariant: 'short' | 'inswinger' | 'outswinger';
+  goalNetSide: 'home' | 'away' | null;
 }
 
 export interface PitchEffectCue {
@@ -196,12 +221,16 @@ export interface PitchEffectCue {
     | 'substitution'
     | 'whistle'
     | 'offside'
-    | 'throw_in';
+    | 'throw_in'
+    | 'tackle'
+    | 'interception'
+    | 'block'
+    | 'tactic';
   x: number;
   y: number;
   label?: string;
   side: 'home' | 'away' | 'neutral';
-  progress: number; // 0..1
+  progress: number;
 }
 
 export interface PitchSimulationInput {
@@ -214,11 +243,10 @@ export interface PitchSimulationInput {
   homePlayers: Player[];
   awayPlayers: Player[];
   activeEvent: MatchEvent | null;
-  eventProgress: number; // 0..1 from playback controller
+  eventProgress: number;
   visibleEvents?: MatchEvent[];
   isReplay?: boolean;
   cameraMode?: 'fm_full' | 'broadcast';
-  /** Real elapsed seconds since last step (clamped internally for stability) */
   dt: number;
 }
 
@@ -242,11 +270,9 @@ export interface PitchSimulationState {
   lastEventMinute: number;
   sentOffIds: Set<string>;
   yellowedIds: Set<string>;
-  // Smooth tactical shift memory to prevent abrupt phase flipping
   smoothedBallX: number;
   smoothedBallY: number;
-  possessionMomentum: number; // -1 (away) to +1 (home), smoothly interpolated
-  // Visual pass indicator (subtle EA FC ground cue)
+  possessionMomentum: number;
   passCue: {
     fromX: number;
     fromY: number;
@@ -261,6 +287,8 @@ export interface PitchSimulationState {
 // ============================================================================
 // Pure Math & Deterministic Helpers
 // ============================================================================
+
+export const FIXED_PITCH_DT = 0.05; // Canonical 20 Hz simulation cadence (FPS-independent!)
 
 export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -304,6 +332,10 @@ function normalizeAngle(a: number): number {
   while (res > Math.PI) res -= Math.PI * 2;
   while (res < -Math.PI) res += Math.PI * 2;
   return res;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  return normalizeAngle(a + normalizeAngle(b - a) * t);
 }
 
 function turnAngleTowards(current: number, target: number, maxDelta: number): number {
@@ -359,6 +391,144 @@ export function assignUniqueJerseyNumbers(positions: Position[]): number[] {
 }
 
 // ============================================================================
+// Single Authoritative Team / Lineup Timeline Resolver
+// ============================================================================
+
+export interface ResolvedTeamPitchState {
+  onPitch: Player[];
+  bench: Player[];
+  formation: FormationName;
+  model: GameModel;
+  posture: LivePosture;
+  subsUsed: number;
+}
+
+export interface InitialTeamLineupSpec {
+  titularesIds: string[];
+  bancoIds: string[];
+  squad: Player[];
+  formation: FormationName;
+  model: GameModel;
+  posture: LivePosture;
+}
+
+function buildInitialResolvedTeam(spec: InitialTeamLineupSpec): ResolvedTeamPitchState {
+  const byId = new Map(spec.squad.map((p) => [p.id, p]));
+  const onPitch = spec.titularesIds
+    .map((id) => byId.get(id))
+    .filter((p): p is Player => !!p);
+  const onPitchIds = new Set(onPitch.map((p) => p.id));
+  const bench = [
+    ...spec.bancoIds
+      .map((id) => byId.get(id))
+      .filter((p): p is Player => !!p && !onPitchIds.has(p.id)),
+    ...spec.squad.filter(
+      (p) => !onPitchIds.has(p.id) && !spec.bancoIds.includes(p.id)
+    ),
+  ].filter((p) => p.lesaoRodadas === 0 && p.suspensoRodadas === 0);
+
+  return {
+    onPitch: onPitch.slice(0, 11),
+    bench: bench.slice(0, 12),
+    formation: spec.formation,
+    model: spec.model,
+    posture: spec.posture,
+    subsUsed: 0,
+  };
+}
+
+/**
+ * Single Source of Truth for active lineups, formations, models, and postures at any visible event slice.
+ * Replaces premature `+2 min` guesses and client-only visual bot overrides!
+ */
+export function resolveTeamsStateFromEvents(
+  visibleEvents: MatchEvent[],
+  initialHome: InitialTeamLineupSpec,
+  initialAway: InitialTeamLineupSpec
+): { home: ResolvedTeamPitchState; away: ResolvedTeamPitchState } {
+  const home = buildInitialResolvedTeam(initialHome);
+  const away = buildInitialResolvedTeam(initialAway);
+  const homeById = new Map(initialHome.squad.map((p) => [p.id, p]));
+  const awayById = new Map(initialAway.squad.map((p) => [p.id, p]));
+
+  for (const ev of visibleEvents) {
+    if (ev.lado !== 'home' && ev.lado !== 'away') continue;
+    const team = ev.lado === 'home' ? home : away;
+    const squadById = ev.lado === 'home' ? homeById : awayById;
+    const tc = ev.tacticalChange;
+
+    if (ev.tipo === 'tactic_change') {
+      if (tc?.formation) team.formation = tc.formation;
+      if (tc?.model) team.model = tc.model;
+      if (tc?.posture) team.posture = tc.posture;
+      if (
+        tc?.swapSlotA !== undefined &&
+        tc?.swapSlotB !== undefined &&
+        tc.swapSlotA >= 0 &&
+        tc.swapSlotB >= 0 &&
+        tc.swapSlotA < team.onPitch.length &&
+        tc.swapSlotB < team.onPitch.length &&
+        tc.swapSlotA !== tc.swapSlotB
+      ) {
+        const tmp = team.onPitch[tc.swapSlotA];
+        team.onPitch[tc.swapSlotA] = team.onPitch[tc.swapSlotB];
+        team.onPitch[tc.swapSlotB] = tmp;
+      }
+      if (!tc && ev.texto) {
+        // Legacy fallback ONLY if tacticalChange payload missing
+        for (const f of Object.keys(FORMATIONS) as FormationName[]) {
+          if (ev.texto.includes(`(${f})`)) team.formation = f;
+        }
+      }
+      continue;
+    }
+
+    if (ev.tipo === 'swap_positions') {
+      const sA = tc?.swapSlotA;
+      const sB = tc?.swapSlotB;
+      if (
+        sA !== undefined &&
+        sB !== undefined &&
+        sA >= 0 &&
+        sB >= 0 &&
+        sA < team.onPitch.length &&
+        sB < team.onPitch.length &&
+        sA !== sB
+      ) {
+        const tmp = team.onPitch[sA];
+        team.onPitch[sA] = team.onPitch[sB];
+        team.onPitch[sB] = tmp;
+      } else if (ev.playerId && ev.secondaryPlayerId) {
+        const idxA = team.onPitch.findIndex((p) => p.id === ev.playerId);
+        const idxB = team.onPitch.findIndex((p) => p.id === ev.secondaryPlayerId);
+        if (idxA !== -1 && idxB !== -1) {
+          const tmp = team.onPitch[idxA];
+          team.onPitch[idxA] = team.onPitch[idxB];
+          team.onPitch[idxB] = tmp;
+        }
+      }
+      continue;
+    }
+
+    if (ev.tipo === 'substitution' && team.subsUsed < 5) {
+      const inId = tc?.playerInId ?? ev.playerId;
+      const outId = tc?.playerOutId ?? ev.secondaryPlayerId;
+      if (!inId || !outId) continue;
+      const outIdx = team.onPitch.findIndex((p) => p.id === outId);
+      if (outIdx === -1) continue;
+      const inIdx = team.bench.findIndex((p) => p.id === inId);
+      const inPlayer = inIdx !== -1 ? team.bench[inIdx] : squadById.get(inId);
+      if (!inPlayer) continue;
+      team.onPitch[outIdx] = inPlayer;
+      if (inIdx !== -1) team.bench.splice(inIdx, 1);
+      team.subsUsed += 1;
+    }
+  }
+
+  return { home, away };
+}
+
+// ============================================================================
 // Formation Base Coordinates (Unified 0..100 Space)
 // ============================================================================
 
@@ -369,7 +539,6 @@ export function getBaseSlotCoord(
 ): { x: number; y: number; position: Position; group: PositionGroup } {
   const form = FORMATIONS[formation] ?? FORMATIONS['4-3-3'];
   const slot = form.slots[slotIdx] ?? form.slots[0];
-  // Home attacks left -> right (GK at x~6, ST at x~72). Away mirrors horizontally & vertically.
   const x = side === 'home' ? slot.pitchX : 100 - slot.pitchX;
   const y = side === 'home' ? slot.pitchY : 100 - slot.pitchY;
   return { x, y, position: slot.position, group: slot.group };
@@ -386,13 +555,11 @@ function getKickoffSlotCoord(
     return { x: side === 'home' ? 5.5 : 94.5, y: 50 };
   }
   const isHome = side === 'home';
-  // Compress everyone strictly inside own half
   let kx = isHome
     ? clamp(10 + ((base.x - 6) / 72) * 37, 12, 47.5)
     : clamp(90 - ((94 - base.x) / 72) * 37, 52.5, 88);
   let ky = base.y;
 
-  // Put the striker on the spot if kicking off; otherwise keep outside center circle (r >= 10.5)
   const isPrimaryStriker = slotIdx === 9 || (slotIdx === 10 && base.group === 'ATA');
   if (side === kickingSide && slotIdx === 9) {
     kx = isHome ? 49.4 : 50.6;
@@ -410,15 +577,117 @@ function getKickoffSlotCoord(
 }
 
 // ============================================================================
-// Play Classification & Choreography Script Builder (Read-Only on Engine Events)
+// Structured Play Classification (Event Metadata First — Zero Narration Guess!)
 // ============================================================================
+
+const STRUCTURED_SUBTYPE_MAP: Record<MatchPlaySubType, PlaySubType> = {
+  kickoff: 'kickoff',
+  second_half: 'second_half',
+  halftime: 'halftime',
+  added_time: 'added_time',
+  fulltime: 'fulltime',
+  tactic_change: 'tactic_change',
+  swap_positions: 'swap_positions',
+  substitution: 'substitution',
+  injury: 'injury',
+  foul_tactical: 'free_kick_foul',
+  yellow_card: 'yellow_card',
+  red_card: 'red_card',
+  offside: 'offside',
+  throw_in: 'throw_in',
+  corner_short: 'corner_kick',
+  corner_inswinger: 'corner_kick',
+  corner_outswinger: 'corner_kick',
+  free_kick_direct: 'shot_goal_long',
+  free_kick_indirect: 'short_pass',
+  free_kick_crossed: 'lofted_cross',
+  penalty_setup: 'penalty_setup',
+  penalty_goal: 'penalty_goal',
+  penalty_saved: 'penalty_saved',
+  penalty_missed_wide: 'shot_off_target',
+  set_piece_second_ball: 'short_pass',
+  short_pass: 'short_pass',
+  build_up_back: 'short_pass',
+  cb_recycle: 'back_pass',
+  dm_pivot_pass: 'short_pass',
+  one_two_wall_pass: 'one_two',
+  first_time_pass: 'one_two',
+  through_ball: 'through_ball',
+  line_breaking_pass: 'through_ball',
+  long_switch: 'long_switch',
+  long_ball_aerial: 'long_ball_aerial',
+  diagonal_pass: 'long_switch',
+  third_man_run: 'one_two',
+  press_escape_pass: 'short_pass',
+  possession_retention: 'back_pass',
+  corridor_progression: 'short_pass',
+  individual_dribble: 'skill_dribble',
+  direction_change_dribble: 'skill_dribble',
+  feint_dribble: 'skill_dribble',
+  explosive_burst: 'counter_carry',
+  fullback_overlap: 'through_ball',
+  byline_run: 'carry_dribble',
+  low_cross: 'low_cross',
+  lofted_cross: 'lofted_cross',
+  early_cross: 'lofted_cross',
+  combination_play: 'one_two',
+  cut_inside: 'skill_dribble',
+  cutback_pass: 'low_cross',
+  midfield_infiltration: 'through_ball',
+  counter_carry: 'counter_carry',
+  numerical_superiority_attack: 'counter_carry',
+  positional_attack: 'short_pass',
+  shot_long_range: 'shot_goal_long',
+  shot_inside_box: 'shot_goal_box',
+  shot_header: 'shot_goal_header',
+  shot_first_time: 'shot_goal_box',
+  rebound_shot: 'shot_goal_box',
+  second_ball_duel: 'short_pass',
+  high_press_win: 'press_steal',
+  ball_carrier_press: 'carry_dribble',
+  defensive_cover: 'defensive_action',
+  interception: 'defensive_action',
+  anticipation: 'defensive_action',
+  tackle_win: 'defensive_action',
+  shot_blocked: 'shot_blocked',
+  cross_cleared: 'defensive_action',
+  defensive_retreat: 'defensive_action',
+  defensive_recomposition: 'defensive_action',
+  counter_press: 'press_steal',
+  low_block_clearance: 'defensive_action',
+  midfield_recovery: 'defensive_action',
+  gk_simple_save: 'shot_saved_catch',
+  gk_diving_save: 'shot_saved_catch',
+  gk_parry_rebound: 'shot_saved_rebound',
+  gk_two_stage_save: 'shot_saved_catch',
+  gk_sweep_rush: 'gk_action',
+  gk_cross_claim: 'gk_action',
+  gk_short_distribution: 'short_pass',
+  gk_long_distribution: 'long_ball_aerial',
+  gk_counter_launch: 'long_ball_aerial',
+  gk_rebound_reaction: 'shot_saved_catch',
+};
 
 export function classifyPlaySubType(
   ev: MatchEvent,
   prevEvent: MatchEvent | null,
   attModel: GameModel
 ): PlaySubType {
-  const txt = ev.texto.toLowerCase();
+  // 1. Authoritative structured path (v2026.4.0+): zero narration parsing!
+  if (ev.playSubType) {
+    if (ev.tipo === 'shot_off') return 'shot_off_target';
+    if (ev.tipo === 'shot_post') return 'shot_post_ricochet';
+    if (ev.tipo === 'block') return 'shot_blocked';
+    if (ev.tipo === 'shot_saved') {
+      return ev.playSubType === 'gk_parry_rebound'
+        ? 'shot_saved_rebound'
+        : 'shot_saved_catch';
+    }
+    const mapped = STRUCTURED_SUBTYPE_MAP[ev.playSubType];
+    if (mapped) return mapped;
+  }
+
+  // 2. Fallback for legacy pre-2026.4.0 events lacking playSubType
   const dist = Math.hypot(ev.destino.x - ev.origem.x, ev.destino.y - ev.origem.y);
   const dy = Math.abs(ev.destino.y - ev.origem.y);
   const dxForward = ev.lado === 'home' ? ev.destino.x - ev.origem.x : ev.origem.x - ev.destino.x;
@@ -436,14 +705,30 @@ export function classifyPlaySubType(
       return 'added_time';
     case 'tactic_change':
       return 'tactic_change';
+    case 'swap_positions':
+      return 'swap_positions';
     case 'substitution':
       return 'substitution';
     case 'injury':
       return 'injury';
     case 'corner':
       return 'corner_kick';
+    case 'throw_in':
+      return 'throw_in';
+    case 'offside':
+      return 'offside';
+    case 'tackle':
+    case 'interception':
+    case 'clearance':
+      return 'defensive_action';
+    case 'block':
+      return 'shot_blocked';
+    case 'gk_action':
+      return 'gk_action';
     case 'foul':
-      if (txt.includes('impedimento') || txt.includes('impedido')) return 'offside';
+      if (ev.texto.toLowerCase().includes('impedimento') || ev.texto.toLowerCase().includes('impedido')) {
+        return 'offside';
+      }
       return 'free_kick_foul';
     case 'yellow_card':
       return 'yellow_card';
@@ -455,66 +740,28 @@ export function classifyPlaySubType(
       return 'penalty_goal';
     case 'penalty_missed':
       return 'penalty_saved';
-    case 'cross': {
-      const isLow = txt.includes('rasteir') || dist < 17;
-      return isLow ? 'low_cross' : 'lofted_cross';
-    }
-    case 'dribble': {
-      if (txt.includes('pressão alta') || txt.includes('rouba a bola')) return 'press_steal';
-      if (txt.includes('dispara') || txt.includes('velocidade') || txt.includes('contra-ataque')) return 'counter_carry';
-      if (txt.includes('limpa') || txt.includes('ginga') || txt.includes('drible curto')) return 'skill_dribble';
-      return 'carry_dribble';
-    }
+    case 'cross':
+      return dist < 17 ? 'low_cross' : 'lofted_cross';
+    case 'dribble':
+      return dist >= 16 ? 'counter_carry' : 'skill_dribble';
     case 'pass': {
-      if (txt.includes('impedimento') || txt.includes('impedido')) return 'offside';
-      if (
-        txt.includes('arremesso lateral') ||
-        txt.includes('cobra o lateral') ||
-        ev.origem.y <= 3.5 ||
-        ev.origem.y >= 96.5
-      ) {
-        return 'throw_in';
-      }
-      if (txt.includes('inversão') || txt.includes('inverte') || txt.includes('lado a lado') || dy >= 36) {
-        return 'long_switch';
-      }
-      if (
-        txt.includes('ligação direta') ||
-        txt.includes('pelo alto') ||
-        txt.includes('esticada') ||
-        (dist >= 34 && attModel === 'Bola longa')
-      ) {
-        return 'long_ball_aerial';
-      }
-      if (txt.includes('tabela') || txt.includes('toque curto')) return 'one_two';
-      if (
-        txt.includes('enfia') ||
-        txt.includes('entre os zagueiros') ||
-        txt.includes('costas da zaga') ||
-        txt.includes('contra-ataque') ||
-        (dxForward >= 24 && dist >= 25)
-      ) {
-        return 'through_ball';
-      }
-      if (txt.includes('recua') || dxForward < -4) return 'back_pass';
+      if (ev.origem.y <= 3.5 || ev.origem.y >= 96.5) return 'throw_in';
+      if (dy >= 36) return 'long_switch';
+      if (dist >= 34 && attModel === 'Bola longa') return 'long_ball_aerial';
+      if (dxForward >= 24 && dist >= 25) return 'through_ball';
+      if (dxForward < -4) return 'back_pass';
       return 'short_pass';
     }
-    case 'goal': {
-      if (txt.includes('sobe mais alto') || txt.includes('testa') || txt.includes('cabeça') || prevEvent?.tipo === 'cross') {
-        return 'shot_goal_header';
-      }
-      if (txt.includes('fora da área') || txt.includes('foguete') || dist >= 22) {
-        return 'shot_goal_long';
-      }
+    case 'goal':
+      if (prevEvent?.tipo === 'cross') return 'shot_goal_header';
+      if (dist >= 22) return 'shot_goal_long';
       return 'shot_goal_box';
-    }
-    case 'shot_saved': {
-      const isCleanCatch = txt.includes('firme') && !txt.includes('espalma');
-      return isCleanCatch ? 'shot_saved_catch' : 'shot_saved_rebound';
-    }
+    case 'shot_saved':
+      return 'shot_saved_rebound';
     case 'shot_post':
       return 'shot_post_ricochet';
     case 'shot_off':
+    default:
       return 'shot_off_target';
   }
 }
@@ -550,6 +797,7 @@ function buildChoreographedPlay(
 ): ChoreographedPlay {
   const prevEv = state.activePlay?.event ?? null;
   const subType = classifyPlaySubType(ev, prevEv, attModel);
+  const rawSub = ev.playSubType;
   const isHome = ev.lado === 'home';
   const isAway = ev.lado === 'away';
   const primarySide: 'home' | 'away' | 'neutral' = isHome ? 'home' : isAway ? 'away' : 'neutral';
@@ -557,25 +805,41 @@ function buildChoreographedPlay(
   const attActors = primarySide === 'away' ? state.awayActors : state.homeActors;
   const defActors = primarySide === 'away' ? state.homeActors : state.awayActors;
 
-  // Resolve primary actor
+  const isGkActorEvent =
+    ev.tipo === 'gk_action' &&
+    rawSub !== 'gk_simple_save' &&
+    rawSub !== 'gk_diving_save' &&
+    rawSub !== 'gk_parry_rebound' &&
+    rawSub !== 'gk_two_stage_save';
+
   const primarySlot =
     primarySide === 'neutral'
       ? -1
-      : resolveSlotIndex(attActors, ev.playerId, ev.origem, false);
+      : resolveSlotIndex(attActors, ev.playerId, ev.origem, isGkActorEvent);
 
-  // Resolve secondary actor (receiver on passes/crosses, GK on shot_saved/penalty_missed, subbed-out player on substitution)
   let secondarySide: 'home' | 'away' | 'neutral' = primarySide;
   let secondarySlot = -1;
-  if (ev.tipo === 'shot_saved' || ev.tipo === 'penalty_missed') {
+  if (
+    ev.tipo === 'shot_saved' ||
+    ev.tipo === 'block' ||
+    (ev.tipo === 'penalty_missed' && rawSub !== 'penalty_missed_wide')
+  ) {
     secondarySide = primarySide === 'home' ? 'away' : 'home';
-    secondarySlot = 0; // opposing GK
+    secondarySlot =
+      ev.tipo === 'block'
+        ? resolveSlotIndex(defActors, ev.secondaryPlayerId, ev.destino, false)
+        : 0;
   } else if (ev.secondaryPlayerId && primarySide !== 'neutral') {
-    const inAtt = attActors.findIndex((a) => a.playerId === ev.secondaryPlayerId && !a.isSentOff);
+    const inAtt = attActors.findIndex(
+      (a) => a.playerId === ev.secondaryPlayerId && !a.isSentOff
+    );
     if (inAtt !== -1) {
       secondarySide = primarySide;
       secondarySlot = inAtt;
     } else {
-      const inDef = defActors.findIndex((a) => a.playerId === ev.secondaryPlayerId && !a.isSentOff);
+      const inDef = defActors.findIndex(
+        (a) => a.playerId === ev.secondaryPlayerId && !a.isSentOff
+      );
       if (inDef !== -1) {
         secondarySide = primarySide === 'home' ? 'away' : 'home';
         secondarySlot = inDef;
@@ -583,9 +847,8 @@ function buildChoreographedPlay(
     }
   } else if (
     primarySide !== 'neutral' &&
-    (ev.tipo === 'pass' || ev.tipo === 'cross' || ev.tipo === 'corner')
+    (ev.tipo === 'pass' || ev.tipo === 'cross' || ev.tipo === 'corner' || ev.tipo === 'throw_in')
   ) {
-    // Pick nearest non-primary teammate to destino
     let best = -1;
     let bestD = Infinity;
     for (let i = 1; i < attActors.length; i++) {
@@ -599,7 +862,6 @@ function buildChoreographedPlay(
     secondarySlot = best;
   }
 
-  // Pick nearest defender to origem (for pressing/duels/fouls)
   let defenderSlot = -1;
   if (primarySide !== 'neutral') {
     let bestD = Infinity;
@@ -629,31 +891,25 @@ function buildChoreographedPlay(
   const isFreeKickEvent =
     subType === 'free_kick_foul' || subType === 'yellow_card' || subType === 'red_card';
 
-  // Compute exact distance & angle to defending goal for free-kick wall sizing (1..4 players)
   let wallSize = 0;
   let isDangerousFreeKick = false;
   if (isFreeKickEvent && (ev.lado === 'home' || ev.lado === 'away')) {
-    // On foul/card events, ev.lado is the FOULING (defending) side; attacking side shoots at ev.lado's goal!
     const targetGoalX = ev.lado === 'home' ? 0 : 100;
     const distToGoal = Math.hypot(targetGoalX - ev.origem.x, 50 - ev.origem.y);
-    const angleRad = Math.abs(Math.atan2(50 - ev.origem.y, Math.abs(targetGoalX - ev.origem.x)));
+    const angleRad = Math.abs(
+      Math.atan2(50 - ev.origem.y, Math.abs(targetGoalX - ev.origem.x))
+    );
     if (distToGoal <= 44) {
       isDangerousFreeKick = true;
-      if (distToGoal <= 26 && angleRad < 0.52) {
-        wallSize = 4;
-      } else if (distToGoal <= 34 && angleRad < 0.72) {
-        wallSize = 3;
-      } else if (distToGoal <= 42) {
-        wallSize = 2;
-      } else {
-        wallSize = 1;
-      }
+      if (distToGoal <= 26 && angleRad < 0.52) wallSize = 4;
+      else if (distToGoal <= 34 && angleRad < 0.72) wallSize = 3;
+      else if (distToGoal <= 42) wallSize = 2;
+      else wallSize = 1;
     } else {
       wallSize = 1;
     }
   }
 
-  // Anchor corner ball strictly on the official corner quadrant arc
   const cornerSpot: PitchCoord | null =
     subType === 'corner_kick'
       ? {
@@ -662,39 +918,50 @@ function buildChoreographedPlay(
         }
       : null;
 
-  const txt = ev.texto.toLowerCase();
+  const cornerVariant: 'short' | 'inswinger' | 'outswinger' =
+    rawSub === 'corner_short'
+      ? 'short'
+      : rawSub === 'corner_inswinger'
+        ? 'inswinger'
+        : 'outswinger';
+
   const isCounterAttack =
     subType === 'counter_carry' ||
-    txt.includes('contra-ataque') ||
-    txt.includes('costas da zaga') ||
-    txt.includes('desarrumada') ||
-    (prevEv !== null && prevEv.lado !== 'neutral' && ev.lado !== 'neutral' && prevEv.lado !== ev.lado && (ev.tipo === 'pass' || ev.tipo === 'dribble'));
+    rawSub === 'counter_carry' ||
+    rawSub === 'gk_counter_launch' ||
+    rawSub === 'numerical_superiority_attack' ||
+    (prevEv !== null &&
+      prevEv.possessionSide !== undefined &&
+      ev.possessionSide !== undefined &&
+      prevEv.possessionSide !== 'neutral' &&
+      ev.possessionSide !== 'neutral' &&
+      prevEv.possessionSide !== ev.possessionSide &&
+      (ev.tipo === 'pass' || ev.tipo === 'dribble' || ev.tipo === 'tackle'));
 
-  // Bridge calculation: prevent ball teleports when new event origin differs from current ball position
   const bridgeOrigin: PitchCoord = { x: state.ball.x, y: state.ball.y };
   const effectiveStart = cornerSpot ?? ev.origem;
   const gapDist = Math.hypot(effectiveStart.x - bridgeOrigin.x, effectiveStart.y - bridgeOrigin.y);
+
+  const isAdmin = isAdministrativeEvent(ev);
   const isInstantRestart =
     subType === 'kickoff' ||
     subType === 'second_half' ||
     subType === 'halftime' ||
     subType === 'fulltime' ||
-    subType === 'added_time' ||
-    subType === 'tactic_change';
-  const bridgeNeeded = !isInstantRestart && gapDist > 3.5;
+    isAdmin;
 
-  // Phase breakpoints (0..1) tailored per play type so every play has clear prep -> exec -> recover
+  const bridgeNeeded = !isInstantRestart && gapDist > 3.5;
   let bridgeEnd = bridgeNeeded ? clamp(0.08 + gapDist * 0.0028, 0.1, 0.24) : 0;
   let prepEnd = bridgeEnd + 0.12;
   let execEnd = 0.86;
 
   if (subType === 'corner_kick') {
     bridgeEnd = bridgeNeeded ? 0.12 : 0.04;
-    prepEnd = 0.48; // mandatory preparation: taker reaches flag, ball on arc, attackers & defenders pack box!
+    prepEnd = 0.48;
     execEnd = 0.88;
   } else if (subType === 'throw_in') {
     bridgeEnd = bridgeNeeded ? 0.12 : 0.04;
-    prepEnd = 0.38; // taker reaches touchline & teammates create angles
+    prepEnd = 0.38;
     execEnd = 0.84;
   } else if (subType === 'offside') {
     bridgeEnd = bridgeNeeded ? 0.1 : 0;
@@ -706,20 +973,28 @@ function buildChoreographedPlay(
     execEnd = 0.95;
   } else if (subType === 'penalty_goal' || subType === 'penalty_saved') {
     bridgeEnd = 0;
-    prepEnd = 0.34; // dramatic run-up
-    execEnd = 0.62; // fast strike
-  } else if (subType === 'shot_goal_header' || subType === 'shot_goal_long' || subType === 'shot_goal_box') {
+    prepEnd = 0.34;
+    execEnd = 0.62;
+  } else if (
+    subType === 'shot_goal_header' ||
+    subType === 'shot_goal_long' ||
+    subType === 'shot_goal_box'
+  ) {
     prepEnd = bridgeEnd + 0.14;
-    execEnd = 0.56; // crisp shot followed by net ripple & celebration
-  } else if (subType === 'shot_saved_rebound' || subType === 'shot_post_ricochet') {
+    execEnd = 0.56;
+  } else if (
+    subType === 'shot_saved_rebound' ||
+    subType === 'shot_post_ricochet' ||
+    subType === 'shot_blocked'
+  ) {
     prepEnd = bridgeEnd + 0.12;
-    execEnd = 0.56; // strike lands at 0.56, then 0.56..1.0 shows live rebound / ricochet!
+    execEnd = 0.56;
   } else if (subType === 'shot_saved_catch' || subType === 'shot_off_target') {
     prepEnd = bridgeEnd + 0.12;
     execEnd = 0.68;
   } else if (subType === 'free_kick_foul' || subType === 'yellow_card' || subType === 'red_card') {
     bridgeEnd = bridgeNeeded ? 0.12 : 0;
-    prepEnd = isDangerousFreeKick ? 0.52 : bridgeEnd + 0.24; // mandatory wall + GK alignment before kick!
+    prepEnd = isDangerousFreeKick ? 0.52 : bridgeEnd + 0.24;
     execEnd = 0.88;
   } else if (subType === 'kickoff' || subType === 'second_half') {
     bridgeEnd = 0;
@@ -731,65 +1006,84 @@ function buildChoreographedPlay(
   } else if (subType === 'long_switch' || subType === 'long_ball_aerial' || subType === 'lofted_cross') {
     prepEnd = bridgeEnd + 0.14;
     execEnd = 0.86;
-  } else if (subType === 'carry_dribble' || subType === 'counter_carry' || subType === 'skill_dribble' || subType === 'press_steal') {
+  } else if (
+    subType === 'carry_dribble' ||
+    subType === 'counter_carry' ||
+    subType === 'skill_dribble' ||
+    subType === 'press_steal' ||
+    subType === 'defensive_action'
+  ) {
     prepEnd = bridgeEnd + 0.08;
-    execEnd = 0.9;
+    execEnd = 0.88;
   }
 
-  // Ballistic arc & swerve parameters
+  // Ballistic arc & swerve from structured event metadata first
   const dist = Math.hypot(ev.destino.x - ev.origem.x, ev.destino.y - ev.origem.y);
-  let peakHeight = 0;
-  let curveMagnitude = 0;
-  let curveSign = seededUnit(ev.id, 11) > 0.5 ? 1 : -1;
+  let peakHeight = typeof ev.ballHeightPeak === 'number' ? ev.ballHeightPeak * 1.9 : 0;
+  let curveMagnitude = typeof ev.ballCurve === 'number' ? Math.abs(ev.ballCurve) : 0;
+  let curveSign =
+    typeof ev.ballCurve === 'number' && ev.ballCurve !== 0
+      ? Math.sign(ev.ballCurve)
+      : seededUnit(ev.id, 11) > 0.5
+        ? 1
+        : -1;
 
   if (subType === 'corner_kick') {
-    peakHeight = 12.5;
-    // Inswinger or outswinger bend toward/away from goal
-    curveSign = ev.origem.y < 50 ? 1 : -1;
-    curveMagnitude = 5.4;
-  } else if (subType === 'throw_in') {
-    peakHeight = 4.6;
-    curveMagnitude = 0.6;
-  } else if (subType === 'lofted_cross') {
-    peakHeight = clamp(7.5 + dist * 0.14, 7.5, 13.5);
-    curveSign = ev.origem.y < 50 ? 1 : -1;
-    curveMagnitude = 4.2;
-  } else if (subType === 'low_cross') {
-    peakHeight = 1.6;
-    curveSign = ev.origem.y < 50 ? 1 : -1;
-    curveMagnitude = 2.0;
-  } else if (subType === 'long_switch' || subType === 'long_ball_aerial') {
-    peakHeight = clamp(7 + dist * 0.18, 8.5, 15.5);
-    curveMagnitude = 3.2;
-  } else if (subType === 'through_ball') {
-    peakHeight = dist > 26 ? 3.2 : 0.6;
-    curveMagnitude = 2.4;
-  } else if (subType === 'shot_goal_long') {
-    peakHeight = 6.2;
-    curveMagnitude = 3.4;
-  } else if (subType === 'shot_goal_header') {
-    peakHeight = 4.8;
-    curveMagnitude = 0.8;
-  } else if (subType === 'shot_goal_box' || subType === 'penalty_goal') {
-    peakHeight = 3.4;
-    curveMagnitude = 1.8;
-  } else if (subType === 'shot_saved_rebound' || subType === 'shot_saved_catch' || subType === 'penalty_saved') {
-    peakHeight = 3.6;
-    curveMagnitude = 1.6;
-  } else if (subType === 'shot_post_ricochet') {
-    peakHeight = 4.4;
-    curveMagnitude = 2.0;
-  } else if (subType === 'shot_off_target') {
-    peakHeight = 6.5;
-    curveMagnitude = 2.2;
-  } else {
-    peakHeight = 0.4;
-    curveMagnitude = dist > 16 ? 1.1 : 0.4;
+    if (cornerVariant === 'short') {
+      peakHeight = 0.5;
+      curveMagnitude = 0.5;
+    } else {
+      peakHeight = 12.2;
+      curveSign =
+        (ev.origem.y < 50 ? 1 : -1) * (cornerVariant === 'inswinger' ? 1 : -1);
+      curveMagnitude = cornerVariant === 'inswinger' ? 5.6 : 4.2;
+    }
+  } else if (peakHeight <= 0) {
+    if (subType === 'throw_in') peakHeight = 4.6;
+    else if (subType === 'lofted_cross') peakHeight = clamp(7.5 + dist * 0.14, 7.5, 13.5);
+    else if (subType === 'low_cross') peakHeight = 1.6;
+    else if (subType === 'long_switch' || subType === 'long_ball_aerial') {
+      peakHeight = clamp(7 + dist * 0.18, 8.5, 15.5);
+    } else if (subType === 'through_ball') peakHeight = dist > 26 ? 3.2 : 0.6;
+    else if (subType === 'shot_goal_long') peakHeight = 6.2;
+    else if (subType === 'shot_goal_header') peakHeight = 4.8;
+    else if (subType === 'shot_goal_box' || subType === 'penalty_goal') peakHeight = 3.4;
+    else if (
+      subType === 'shot_saved_rebound' ||
+      subType === 'shot_saved_catch' ||
+      subType === 'penalty_saved'
+    ) {
+      peakHeight = 3.6;
+    } else if (subType === 'shot_post_ricochet') peakHeight = 4.4;
+    else if (subType === 'shot_off_target') peakHeight = 6.5;
+    else if (subType === 'shot_blocked') peakHeight = 2.4;
+    else peakHeight = 0.4;
   }
 
-  // Rebound / ricochet target for saved parries and woodwork hits
+  if (curveMagnitude <= 0 && subType !== 'corner_kick') {
+    if (subType === 'lofted_cross') {
+      curveSign = ev.origem.y < 50 ? 1 : -1;
+      curveMagnitude = 4.0;
+    } else if (subType === 'low_cross') {
+      curveSign = ev.origem.y < 50 ? 1 : -1;
+      curveMagnitude = 2.0;
+    } else if (subType === 'long_switch' || subType === 'long_ball_aerial') {
+      curveMagnitude = 3.0;
+    } else if (subType === 'through_ball') {
+      curveMagnitude = 2.2;
+    } else if (subType === 'shot_goal_long') {
+      curveMagnitude = 3.2;
+    } else {
+      curveMagnitude = dist > 16 ? 1.1 : 0.4;
+    }
+  }
+
   let reboundTarget: PitchCoord | null = null;
-  if (subType === 'shot_saved_rebound' || subType === 'penalty_saved') {
+  if (
+    subType === 'shot_saved_rebound' ||
+    subType === 'penalty_saved' ||
+    subType === 'shot_blocked'
+  ) {
     const dirBack = isHome ? -1 : 1;
     const lateral = (ev.destino.y < 50 ? -1 : 1) * (8 + seededUnit(ev.id, 3) * 10);
     reboundTarget = {
@@ -808,14 +1102,15 @@ function buildChoreographedPlay(
   const goalNetSide: 'home' | 'away' | null =
     ev.tipo === 'goal' || ev.tipo === 'penalty_goal'
       ? isHome
-        ? 'away' // home scores into right (away) goal
-        : 'home' // away scores into left (home) goal
+        ? 'away'
+        : 'home'
       : null;
 
   return {
     eventId: ev.id,
     event: ev,
     subType,
+    rawSubType: rawSub,
     bridgeOrigin,
     releaseOrigin: null,
     bridgeNeeded,
@@ -836,6 +1131,7 @@ function buildChoreographedPlay(
     isDangerousFreeKick,
     wallSize,
     cornerSpot,
+    cornerVariant,
     goalNetSide,
   };
 }
@@ -851,6 +1147,11 @@ function getNaturalGroup(pos: Position): PositionGroup {
   return 'ATA';
 }
 
+function readAttr(pl: Player | undefined, slot: Position, key: keyof Player['atributos']): number {
+  if (pl) return pl.atributos[key];
+  return slot === 'GOL' && key === 'goleiro' ? 75 : 70;
+}
+
 function createActorsForSide(
   formation: FormationName,
   side: 'home' | 'away',
@@ -863,6 +1164,7 @@ function createActorsForSide(
     const coord = getKickoffSlotCoord(formation, side, idx, 'home');
     const pl = players[idx];
     const natPos = (pl?.posicao ?? slot.position) as Position;
+    const compat = pl ? getEffectiveOverallInSlot(pl, slot.position).effective : 72;
     return {
       slotIdx: idx,
       side,
@@ -877,6 +1179,15 @@ function createActorsForSide(
       slotLabel: slot.label,
       subbedIn: false,
       isGk: idx === 0 || slot.group === 'GOL',
+      ritmo: readAttr(pl, slot.position, 'ritmo'),
+      passe: readAttr(pl, slot.position, 'passe'),
+      drible: readAttr(pl, slot.position, 'drible'),
+      finalizacao: readAttr(pl, slot.position, 'finalizacao'),
+      defesa: readAttr(pl, slot.position, 'defesa'),
+      fisico: readAttr(pl, slot.position, 'fisico'),
+      goleiro: readAttr(pl, slot.position, 'goleiro'),
+      overall: pl?.overall ?? 72,
+      slotCompatibility: compat,
       x: coord.x,
       y: coord.y,
       vx: 0,
@@ -953,7 +1264,7 @@ export function createInitialPitchState(
 }
 
 // ============================================================================
-// Tactical Phase Determination & Player Identity-Preserving Roster Sync
+// Roster & Attribute Synchronization (Preserves Identity Across Subs & Swaps)
 // ============================================================================
 
 function syncRosterMetadata(
@@ -969,8 +1280,6 @@ function syncRosterMetadata(
   const form = FORMATIONS[formation] ?? FORMATIONS['4-3-3'];
   const numbers = assignUniqueJerseyNumbers(form.slots.map((s) => s.position));
 
-  // Snapshot previous kinematic states keyed by playerId so position swaps & formation shifts
-  // NEVER teleport player identities—each player physically runs to their new tactical role!
   const prevById = new Map<string, PitchActorState>();
   for (let i = 0; i < actors.length; i++) {
     prevById.set(actors[i].playerId, { ...actors[i] });
@@ -992,10 +1301,17 @@ function syncRosterMetadata(
       const natPos = pl.posicao as Position;
       a.naturalPosition = natPos;
       a.naturalGroup = getNaturalGroup(natPos);
+      a.ritmo = pl.atributos.ritmo;
+      a.passe = pl.atributos.passe;
+      a.drible = pl.atributos.drible;
+      a.finalizacao = pl.atributos.finalizacao;
+      a.defesa = pl.atributos.defesa;
+      a.fisico = pl.atributos.fisico;
+      a.goleiro = pl.atributos.goleiro;
+      a.overall = pl.overall;
+      a.slotCompatibility = getEffectiveOverallInSlot(pl, slot.position).effective;
 
       if (prevSelf) {
-        // Player was already on the pitch (same slot, swapped slot, or shifted formation):
-        // Preserve their exact physical coordinates, velocity, jersey number & facing!
         a.playerId = pl.id;
         a.name = pl.nome;
         a.shortName = shortPlayerName(pl.nome);
@@ -1011,9 +1327,12 @@ function syncRosterMetadata(
         a.subbedIn = prevSelf.subbedIn;
         const baseStam = pl.condicaoFisica ?? 90;
         const drain = a.isGk ? minute * 0.08 : minute * 0.34;
-        a.stamina = clamp(prevSelf.subbedIn ? Math.max(70, baseStam - drain * 0.35) : baseStam - drain, 28, 100);
+        a.stamina = clamp(
+          prevSelf.subbedIn ? Math.max(70, baseStam - drain * 0.35) : baseStam - drain,
+          26,
+          100
+        );
       } else {
-        // Brand-new substitute entering the pitch!
         const prevWasPlaceholder = a.playerId.startsWith(`${side}_slot_`);
         a.playerId = pl.id;
         a.name = pl.nome;
@@ -1021,7 +1340,6 @@ function syncRosterMetadata(
         a.stamina = Math.max(85, pl.condicaoFisica ?? 92);
         a.number = numbers[i];
         if (elapsed > 0.35 || !prevWasPlaceholder) {
-          // Spawn at technical touchline so substitute physically runs onto the pitch into their new role
           a.x = side === 'home' ? 47.5 : 52.5;
           a.y = 97.6;
           a.vx = 0;
@@ -1042,6 +1360,10 @@ function syncRosterMetadata(
   }
 }
 
+// ============================================================================
+// Team Tactical Phase & Set-Piece Target Solvers
+// ============================================================================
+
 function determineTeamPhases(
   play: ChoreographedPlay | null,
   phase: PlayPhase,
@@ -1057,7 +1379,13 @@ function determineTeamPhases(
   if (st === 'halftime' || st === 'fulltime' || st === 'injury' || st === 'substitution') {
     return { homePhase: 'stoppage', awayPhase: 'stoppage' };
   }
-  if ((st === 'shot_goal_box' || st === 'shot_goal_header' || st === 'shot_goal_long' || st === 'penalty_goal') && phase === 'recover') {
+  if (
+    (st === 'shot_goal_box' ||
+      st === 'shot_goal_header' ||
+      st === 'shot_goal_long' ||
+      st === 'penalty_goal') &&
+    phase === 'recover'
+  ) {
     return play.primarySide === 'home'
       ? { homePhase: 'celebration', awayPhase: 'stoppage' }
       : { homePhase: 'stoppage', awayPhase: 'celebration' };
@@ -1079,15 +1407,11 @@ function determineTeamPhases(
         ? 'transition_attack'
         : 'organized_attack';
 
-    if (play.isCounterAttack) {
-      awayPhase = 'transition_defense';
-    } else if (awayPosture === 'Pressão' || (awayPosture === 'Atacar' && ballX < 58)) {
+    if (play.isCounterAttack) awayPhase = 'transition_defense';
+    else if (awayPosture === 'Pressão' || (awayPosture === 'Atacar' && ballX < 58)) {
       awayPhase = 'high_press';
-    } else if (awayPosture === 'Defender' || ballX > 72) {
-      awayPhase = 'low_block';
-    } else {
-      awayPhase = 'organized_defense';
-    }
+    } else if (awayPosture === 'Defender' || ballX > 72) awayPhase = 'low_block';
+    else awayPhase = 'organized_defense';
   } else {
     awayPhase = play.isCounterAttack
       ? 'counter_attack'
@@ -1095,34 +1419,16 @@ function determineTeamPhases(
         ? 'transition_attack'
         : 'organized_attack';
 
-    if (play.isCounterAttack) {
-      homePhase = 'transition_defense';
-    } else if (homePosture === 'Pressão' || (homePosture === 'Atacar' && ballX > 42)) {
+    if (play.isCounterAttack) homePhase = 'transition_defense';
+    else if (homePosture === 'Pressão' || (homePosture === 'Atacar' && ballX > 42)) {
       homePhase = 'high_press';
-    } else if (homePosture === 'Defender' || ballX < 28) {
-      homePhase = 'low_block';
-    } else {
-      homePhase = 'organized_defense';
-    }
+    } else if (homePosture === 'Defender' || ballX < 28) homePhase = 'low_block';
+    else homePhase = 'organized_defense';
   }
 
   return { homePhase, awayPhase };
 }
 
-function getPostureOffset(posture: LivePosture): number {
-  switch (posture) {
-    case 'Atacar':
-      return 6.8;
-    case 'Pressão':
-      return 9.2;
-    case 'Defender':
-      return -7.5;
-    default:
-      return 0;
-  }
-}
-
-/** Compute corner kick attacking and defending assignments cleanly in 0..100 space */
 function getCornerTarget(
   actor: PitchActorState,
   isAttacking: boolean,
@@ -1136,10 +1442,7 @@ function getCornerTarget(
   const topCorner = cornerY < 50;
 
   if (actor.isGk) {
-    if (isAttacking) {
-      return { x: attackDir === 1 ? 18 : 82, y: 50, state: 'gk_ready' };
-    }
-    // Defending GK commands the 6-yard box, slightly skewed toward corner side
+    if (isAttacking) return { x: attackDir === 1 ? 18 : 82, y: 50, state: 'gk_ready' };
     return {
       x: goalX - attackDir * 3.8,
       y: topCorner ? 47.5 : 52.5,
@@ -1148,7 +1451,6 @@ function getCornerTarget(
   }
 
   if (isTaker) {
-    // Taker physically arrives right beside the corner flag arc during preparation, then strikes on execute
     const runUp = phase === 'prepare' ? 1.5 : 0.35;
     return {
       x: clamp(goalX - attackDir * (0.6 + runUp * 0.35), 0.9, 99.1),
@@ -1157,27 +1459,15 @@ function getCornerTarget(
     };
   }
 
-  // Run timing inside box once corner is struck
   const rush = phase === 'execute' || phase === 'recover' ? easeOutCubic(execT) : 0;
 
   if (isAttacking) {
-    // 2 defenders stay back near halfway line against counters
     if (actor.slotIdx === 1 || actor.slotIdx === 4) {
-      return {
-        x: 50 - attackDir * 4,
-        y: actor.slotIdx === 1 ? 34 : 66,
-        state: 'marking',
-      };
+      return { x: 50 - attackDir * 4, y: actor.slotIdx === 1 ? 34 : 66, state: 'marking' };
     }
-    // Short option near corner
     if (actor.slotIdx === 6) {
-      return {
-        x: goalX - attackDir * 11,
-        y: topCorner ? 16 : 84,
-        state: 'jogging',
-      };
+      return { x: goalX - attackDir * 11, y: topCorner ? 16 : 84, state: 'jogging' };
     }
-    // Edge-of-box rebound hunters
     if (actor.slotIdx === 5 || actor.slotIdx === 7) {
       return {
         x: goalX - attackDir * 21,
@@ -1185,13 +1475,12 @@ function getCornerTarget(
         state: 'jogging',
       };
     }
-    // Box attackers making dynamic near-post, penalty-spot, and far-post runs!
     const boxSlots: Record<number, { startX: number; endX: number; startY: number; endY: number }> = {
-      2: { startX: 14, endX: 7.5, startY: topCorner ? 37 : 63, endY: topCorner ? 42 : 58 }, // CB near post
-      3: { startX: 15, endX: 8.5, startY: topCorner ? 61 : 39, endY: topCorner ? 57 : 43 }, // CB far post
-      8: { startX: 16, endX: 9.5, startY: 46, endY: 48 }, // Winger
-      9: { startX: 13, endX: 6.5, startY: 50, endY: 50 }, // Striker central
-      10: { startX: 15, endX: 8.8, startY: topCorner ? 67 : 33, endY: topCorner ? 60 : 40 }, // Far post runner
+      2: { startX: 14, endX: 7.5, startY: topCorner ? 37 : 63, endY: topCorner ? 42 : 58 },
+      3: { startX: 15, endX: 8.5, startY: topCorner ? 61 : 39, endY: topCorner ? 57 : 43 },
+      8: { startX: 16, endX: 9.5, startY: 46, endY: 48 },
+      9: { startX: 13, endX: 6.5, startY: 50, endY: 50 },
+      10: { startX: 15, endX: 8.8, startY: topCorner ? 67 : 33, endY: topCorner ? 60 : 40 },
     };
     const b = boxSlots[actor.slotIdx] ?? { startX: 15, endX: 10, startY: 50, endY: 50 };
     return {
@@ -1200,24 +1489,19 @@ function getCornerTarget(
       state: rush > 0.25 ? 'aerial_duel' : 'jogging',
     };
   } else {
-    // Defending corner: 1 striker stays high for counter, rest pack 6-yard & penalty box
     if (actor.slotIdx === 9) {
-      return {
-        x: 50 - attackDir * 5,
-        y: 50,
-        state: 'idle',
-      };
+      return { x: 50 - attackDir * 5, y: 50, state: 'idle' };
     }
     const defCoords: Record<number, { dx: number; y: number }> = {
-      1: { dx: 5.5, y: topCorner ? 38 : 62 }, // Near-post guard
-      2: { dx: 7.2, y: 46 }, // Zonal CB
-      3: { dx: 7.2, y: 54 }, // Zonal CB
-      4: { dx: 5.8, y: topCorner ? 62 : 38 }, // Far-post guard
-      5: { dx: 11.5, y: 44 }, // Marker
-      6: { dx: 11.5, y: 56 }, // Marker
-      7: { dx: 16.5, y: topCorner ? 32 : 68 }, // Edge of box
-      8: { dx: 12.0, y: topCorner ? 22 : 78 }, // Short-corner blocker
-      10: { dx: 18.5, y: 50 }, // Second ball
+      1: { dx: 5.5, y: topCorner ? 38 : 62 },
+      2: { dx: 7.2, y: 46 },
+      3: { dx: 7.2, y: 54 },
+      4: { dx: 5.8, y: topCorner ? 62 : 38 },
+      5: { dx: 11.5, y: 44 },
+      6: { dx: 11.5, y: 56 },
+      7: { dx: 16.5, y: topCorner ? 32 : 68 },
+      8: { dx: 12.0, y: topCorner ? 22 : 78 },
+      10: { dx: 18.5, y: 50 },
     };
     const d = defCoords[actor.slotIdx] ?? { dx: 11, y: 50 };
     return {
@@ -1228,7 +1512,6 @@ function getCornerTarget(
   }
 }
 
-/** Compute distance & angle-aware defensive wall (1..4 players) + GK alignment for free kicks */
 function getFreeKickTarget(
   actor: PitchActorState,
   ballSpot: PitchCoord,
@@ -1241,7 +1524,6 @@ function getFreeKickTarget(
   const goalX = attackDir === 1 ? 100 : 0;
   if (actor.isGk) {
     if (isAttacking) return { x: attackDir === 1 ? 14 : 86, y: 50, state: 'gk_ready' };
-    // Defending GK protects the far-post side uncovered by the wall, scaled by angle
     const angleBias = clamp((50 - ballSpot.y) / 36, -1, 1);
     const gkOffset = wallSize >= 3 ? (ballSpot.y < 50 ? 2.8 : -2.8) : angleBias * -2.2;
     return { x: goalX - attackDir * 2.6, y: clamp(50 + gkOffset, 44.5, 55.5), state: 'gk_ready' };
@@ -1264,7 +1546,6 @@ function getFreeKickTarget(
     };
   }
 
-  // Assign wall members strictly by wallSize (1..4) perpendicular to shot vector at 9.15m (~8.7u)
   const wallCandidateSlots = [5, 6, 7, 8].slice(0, clamp(wallSize, 1, 4));
   const wallPosIdx = wallCandidateSlots.indexOf(actor.slotIdx);
   if (!isAttacking && wallPosIdx !== -1) {
@@ -1289,7 +1570,6 @@ function getFreeKickTarget(
       state: 'idle',
     };
   } else {
-    // Defenders hold coherent offside line near 18-yard edge
     const lineX = goalX - attackDir * 15.8;
     if (actor.group === 'DEF') {
       const spreadY = 28 + (actor.slotIdx - 1) * 13;
@@ -1303,7 +1583,6 @@ function getFreeKickTarget(
   }
 }
 
-/** Throw-in choreography along touchline with short & down-the-line options */
 function getThrowInTarget(
   actor: PitchActorState,
   spot: PitchCoord,
@@ -1319,7 +1598,11 @@ function getThrowInTarget(
   const inward = topLine ? 1 : -1;
 
   if (actor.isGk) {
-    return { x: isAttacking ? (attackDir === 1 ? 10 : 90) : (attackDir === 1 ? 94 : 6), y: 50, state: 'gk_ready' };
+    return {
+      x: isAttacking ? (attackDir === 1 ? 10 : 90) : attackDir === 1 ? 94 : 6,
+      y: 50,
+      state: 'gk_ready',
+    };
   }
   if (isTaker) {
     return {
@@ -1336,7 +1619,6 @@ function getThrowInTarget(
     };
   }
   if (isAttacking) {
-    // Nearby teammates offer short triangle & down-the-line runs
     if (actor.slotIdx === 6 || actor.slotIdx === 7) {
       return {
         x: clamp(spot.x + attackDir * (actor.slotIdx === 6 ? 7 : -6), 8, 92),
@@ -1350,7 +1632,6 @@ function getThrowInTarget(
       state: 'idle',
     };
   }
-  // Defending team compresses tightly toward the throw-in flank
   return {
     x: clamp(spot.x - attackDir * (4 + (actor.slotIdx % 4) * 5), 8, 92),
     y: clamp(lineY + inward * (10 + (actor.slotIdx % 5) * 11), 10, 90),
@@ -1358,7 +1639,6 @@ function getThrowInTarget(
   };
 }
 
-/** Penalty kick choreography (everyone outside box except taker and GK) */
 function getPenaltyTarget(
   actor: PitchActorState,
   isAttacking: boolean,
@@ -1394,7 +1674,6 @@ function getPenaltyTarget(
     };
   }
 
-  // All other players lined up outside penalty box arc (18-yard line is 16.5u from goal)
   const arcX = goalX - attackDir * 20.5;
   const sideBias = actor.slotIdx % 2 === 0 ? -1 : 1;
   const yOff = 12 + (actor.slotIdx % 5) * 6.5;
@@ -1407,7 +1686,7 @@ function getPenaltyTarget(
 }
 
 // ============================================================================
-// Ball Physics & Trajectory Evaluator
+// Ball Physics & Synchronized Trajectory Evaluator
 // ============================================================================
 
 function computePlayPhase(
@@ -1463,28 +1742,8 @@ function evaluateBallTrajectory(
   const ev = play.event;
   const st = play.subType;
 
-  // Bind open-play origin to the actual kicker's boot so the ball NEVER floats away from the player!
-  const footPos: PitchCoord | null =
-    primaryActor && !play.isSetPiece
-      ? {
-          x: clamp(primaryActor.x + Math.cos(primaryActor.facing) * 1.15, 1.5, 98.5),
-          y: clamp(primaryActor.y + Math.sin(primaryActor.facing) * 1.15, 2.0, 98.0),
-        }
-      : null;
-
-  const dest =
-    secondaryActor &&
-    !play.isSetPiece &&
-    (ev.tipo === 'pass' || ev.tipo === 'cross') &&
-    Math.hypot(secondaryActor.x - ev.destino.x, secondaryActor.y - ev.destino.y) < 16
-      ? {
-          x: lerp(ev.destino.x, secondaryActor.x, 0.55),
-          y: lerp(ev.destino.y, secondaryActor.y, 0.55),
-        }
-      : ev.destino;
-
-  // Special non-play stoppages
-  if (st === 'halftime' || st === 'fulltime' || st === 'added_time' || st === 'tactic_change') {
+  // Administrative & clock events NEVER invent ball passes or reset ball prematurely mid-half!
+  if (st === 'halftime' || st === 'fulltime') {
     return {
       x: lerp(play.bridgeOrigin.x, 50, easeInOutSine(localT)),
       y: lerp(play.bridgeOrigin.y, 50, easeInOutSine(localT)),
@@ -1496,6 +1755,44 @@ function evaluateBallTrajectory(
       effectiveDest: { x: 50, y: 50 },
     };
   }
+  if (
+    st === 'tactic_change' ||
+    st === 'swap_positions' ||
+    st === 'substitution' ||
+    st === 'added_time'
+  ) {
+    return {
+      x: play.bridgeOrigin.x,
+      y: play.bridgeOrigin.y,
+      z: 0,
+      state: 'dead_ball',
+      justBounced: false,
+      hitGoalNet: false,
+      effectiveOrigin: play.bridgeOrigin,
+      effectiveDest: play.bridgeOrigin,
+    };
+  }
+
+  const footPos: PitchCoord | null =
+    primaryActor && !play.isSetPiece
+      ? {
+          x: clamp(primaryActor.x + Math.cos(primaryActor.facing) * 1.15, 1.5, 98.5),
+          y: clamp(primaryActor.y + Math.sin(primaryActor.facing) * 1.15, 2.0, 98.0),
+        }
+      : null;
+
+  // Synchronize pass destination toward the receiver so ball NEVER reaches empty turf before receiver!
+  const recTargetCoord = ev.receiverEnd ?? ev.destino;
+  const dest =
+    secondaryActor &&
+    !play.isSetPiece &&
+    (ev.tipo === 'pass' || ev.tipo === 'cross') &&
+    Math.hypot(secondaryActor.x - recTargetCoord.x, secondaryActor.y - recTargetCoord.y) < 18
+      ? {
+          x: lerp(recTargetCoord.x, secondaryActor.x, 0.72),
+          y: lerp(recTargetCoord.y, secondaryActor.y, 0.72),
+        }
+      : recTargetCoord;
 
   const setPieceOrigin: PitchCoord =
     play.cornerSpot ??
@@ -1503,7 +1800,6 @@ function evaluateBallTrajectory(
       ? { x: clamp(ev.origem.x, 4, 96), y: ev.origem.y < 50 ? 1.3 : 98.7 }
       : ev.origem);
 
-  // Phase 1: Smooth bridge from previous ball spot directly to kicker's boot (or set-piece spot)
   if (phase === 'bridge') {
     const bridgeTarget = play.isSetPiece ? setPieceOrigin : footPos ?? ev.origem;
     const t = easeInOutSine(localT);
@@ -1521,7 +1817,6 @@ function evaluateBallTrajectory(
     };
   }
 
-  // Phase 2: Preparation (ball held strictly at primary carrier's feet or exact set-piece spot)
   if (phase === 'prepare') {
     if (play.isSetPiece) {
       return {
@@ -1548,7 +1843,6 @@ function evaluateBallTrajectory(
     };
   }
 
-  // Lock exact release origin at the first frame of execute so kick contact is 100% seamless!
   if (!play.releaseOrigin) {
     play.releaseOrigin = play.isSetPiece
       ? { ...setPieceOrigin }
@@ -1558,17 +1852,14 @@ function evaluateBallTrajectory(
   }
   const lockedOrigin = play.releaseOrigin;
 
-  // Phase 3: Execution (ball moves along calculated trajectory from lockedOrigin -> dest)
   if (phase === 'execute') {
-    // Stoppage/foul/card/sub/injury/offside keeps ball stationary near spot
     if (
       st === 'free_kick_foul' ||
       st === 'yellow_card' ||
       st === 'red_card' ||
       st === 'offside' ||
       st === 'penalty_setup' ||
-      st === 'injury' ||
-      st === 'substitution'
+      st === 'injury'
     ) {
       return {
         x: setPieceOrigin.x,
@@ -1582,20 +1873,21 @@ function evaluateBallTrajectory(
       };
     }
 
-    // Dribble / carry: ball stays physically glued ahead of carrier's feet with rhythmic touch cadence!
     if (
       st === 'carry_dribble' ||
       st === 'counter_carry' ||
       st === 'skill_dribble' ||
       st === 'press_steal'
     ) {
-      const touchCadence = Math.abs(Math.sin(elapsed * 8.5));
+      const touchCadence = primaryActor
+        ? Math.abs(Math.sin(primaryActor.stridePhase))
+        : Math.abs(Math.sin(elapsed * 8.5));
       if (primaryActor) {
-        const reach = 1.2 + touchCadence * 0.65;
+        const reach = 1.25 + touchCadence * 0.72;
         return {
           x: clamp(primaryActor.x + Math.cos(primaryActor.facing) * reach, 1.5, 98.5),
           y: clamp(primaryActor.y + Math.sin(primaryActor.facing) * reach, 2.0, 98.0),
-          z: touchCadence < 0.22 ? 0.35 : 0,
+          z: touchCadence < 0.24 ? 0.38 : 0,
           state: 'held',
           justBounced: false,
           hitGoalNet: false,
@@ -1616,7 +1908,6 @@ function evaluateBallTrajectory(
       };
     }
 
-    // Passes, crosses, corners, shots -> Bezier curve + realistic speed profile + altitude z
     const isShot =
       st === 'shot_goal_box' ||
       st === 'shot_goal_header' ||
@@ -1626,14 +1917,12 @@ function evaluateBallTrajectory(
       st === 'shot_saved_rebound' ||
       st === 'penalty_saved' ||
       st === 'shot_post_ricochet' ||
-      st === 'shot_off_target';
+      st === 'shot_off_target' ||
+      st === 'shot_blocked';
 
     const isAerial = play.peakHeight >= 2.2;
-
-    // Ground passes decelerate with grass friction; shots rocket fast with slight air drag
     const travelT = isShot ? easeOutQuad(localT) : isAerial ? localT : easeOutCubic(localT);
 
-    // Goal target extends slightly inside the net so ball visibly hits the back mesh!
     const targetPt: PitchCoord =
       play.goalNetSide === 'away'
         ? { x: 101.6, y: clamp(dest.y, 43.2, 56.8) }
@@ -1654,7 +1943,6 @@ function evaluateBallTrajectory(
 
     const pos = evaluateQuadraticBezier(lockedOrigin, ctrl, targetPt, travelT);
 
-    // Height profile: parabolic arc with realistic late bounce for long aerial balls
     let z = 0;
     let justBounced = false;
     if (st === 'long_ball_aerial' || st === 'long_switch') {
@@ -1667,12 +1955,9 @@ function evaluateBallTrajectory(
         if (bounceT < 0.14) justBounced = true;
       }
     } else if (isShot) {
-      // Shots rise quickly and stay airborne into the goal/gloves
       z = play.peakHeight * Math.sin(travelT * Math.PI * 0.78);
     } else if (isAerial) {
       z = play.peakHeight * 4 * travelT * (1 - travelT);
-    } else {
-      z = 0;
     }
 
     const hitGoalNet = play.goalNetSide !== null && localT >= 0.88;
@@ -1695,11 +1980,14 @@ function evaluateBallTrajectory(
     };
   }
 
-  // Phase 4: Recovery / Resolution (rebounds, post ricochets, net settling, receiver control)
+  // Phase 4: Recover
   if (play.goalNetSide !== null) {
     const netX = play.goalNetSide === 'away' ? 101.8 : -1.8;
     const netY = clamp(dest.y, 43.4, 56.6);
-    const settleZ = Math.max(0, 1.8 * Math.exp(-localT * 4) * Math.abs(Math.cos(localT * Math.PI * 2.5)));
+    const settleZ = Math.max(
+      0,
+      1.8 * Math.exp(-localT * 4) * Math.abs(Math.cos(localT * Math.PI * 2.5))
+    );
     return {
       x: netX,
       y: netY,
@@ -1713,7 +2001,6 @@ function evaluateBallTrajectory(
   }
 
   if (play.reboundTarget) {
-    // Rebound after GK parry or woodwork ricochet with realistic decaying bounce!
     const t = easeOutCubic(localT);
     const rx = lerp(dest.x, play.reboundTarget.x, t);
     const ry = lerp(dest.y, play.reboundTarget.y, t);
@@ -1747,9 +2034,10 @@ function evaluateBallTrajectory(
     };
   }
 
-  // Ball controlled at destination (or receiver's feet)
   const recPt =
-    secondaryActor && !play.isSetPiece && Math.hypot(secondaryActor.x - dest.x, secondaryActor.y - dest.y) < 12
+    secondaryActor &&
+    !play.isSetPiece &&
+    Math.hypot(secondaryActor.x - dest.x, secondaryActor.y - dest.y) < 12
       ? {
           x: clamp(secondaryActor.x + Math.cos(secondaryActor.facing) * 1.1, 1.5, 98.5),
           y: clamp(secondaryActor.y + Math.sin(secondaryActor.facing) * 1.1, 2.0, 98.0),
@@ -1769,7 +2057,7 @@ function evaluateBallTrajectory(
 }
 
 // ============================================================================
-// Intelligent Off-Ball & Tactical Target Solver (22 Players)
+// Intelligent Off-Ball & Organized Formation Solver (22 Players)
 // ============================================================================
 
 function computeSideTargets(
@@ -1787,7 +2075,9 @@ function computeSideTargets(
   ballY: number,
   smoothedBallX: number,
   smoothedBallY: number,
-  possession: 'home' | 'away'
+  possession: 'home' | 'away',
+  ballVx = 0,
+  ballVy = 0
 ) {
   const isHome = side === 'home';
   const attackDir: 1 | -1 = isHome ? 1 : -1;
@@ -1797,67 +2087,35 @@ function computeSideTargets(
   const activeOutfieldCount = actors.filter((a) => !a.isGk && !a.isSentOff).length;
   const manDownDeficit = Math.max(0, 10 - activeOutfieldCount);
 
-  // Posture + GameModel shift profiles
-  const postureShift = getPostureOffset(posture);
-  let modelLineShift = 0;
-  let widthFactor = 1.0;
-  let compactX = 1.0;
+  const strategy = getStrategyMovementProfile(
+    posture,
+    model,
+    hasPossession,
+    teamPhase === 'counter_attack',
+    manDownDeficit
+  );
 
-  if (model === 'Posse de bola') {
-    modelLineShift = hasPossession ? 4.5 : 2.0;
-    widthFactor = hasPossession ? 1.12 : 0.9;
-    compactX = 0.86;
-  } else if (model === 'Contra-ataque') {
-    modelLineShift = hasPossession ? (teamPhase === 'counter_attack' ? 10.5 : 2.5) : -6.5;
-    widthFactor = hasPossession ? 1.04 : 0.84;
-    compactX = hasPossession ? 1.08 : 0.78;
-  } else if (model === 'Jogada pelas pontas') {
-    modelLineShift = hasPossession ? 5.0 : -1.5;
-    widthFactor = hasPossession ? 1.2 : 0.92;
-    compactX = 0.96;
-  } else if (model === 'Bola longa') {
-    modelLineShift = hasPossession ? 6.5 : -4.0;
-    widthFactor = 0.95;
-    compactX = 1.12;
-  } else if (model === 'Chute de fora') {
-    modelLineShift = hasPossession ? 3.5 : -1.0;
-    widthFactor = 0.96;
-    compactX = 0.9;
-  }
+  const lateralSlide = (smoothedBallY - 50) * (hasPossession ? 0.24 : 0.36);
 
-  // Numerical inferiority pulls the team slightly deeper & tighter horizontally
-  if (manDownDeficit > 0) {
-    modelLineShift -= manDownDeficit * 3.8;
-    widthFactor *= 0.9;
-    compactX *= 0.88;
-  }
-
-  // Ball-oriented lateral shift (realistic zonal sliding!)
-  const lateralSlide = (smoothedBallY - 50) * (hasPossession ? 0.24 : 0.38);
-
-  // Identify closest defender for pressing / second defender for cover when out of possession
+  // Identify ONE primary presser & ONE covering defender (never swarm the ball!)
   let presserSlot = -1;
   let coverSlot = -1;
   if (!hasPossession && teamPhase !== 'set_piece_defense' && teamPhase !== 'stoppage') {
-    let best1 = Infinity;
-    let best2 = Infinity;
-    for (let i = 1; i < actors.length; i++) {
-      if (actors[i].isSentOff) continue;
-      const d = Math.hypot(actors[i].x - ballX, actors[i].y - ballY);
-      if (d < best1) {
-        best2 = best1;
-        coverSlot = presserSlot;
-        best1 = d;
-        presserSlot = i;
-      } else if (d < best2) {
-        best2 = d;
-        coverSlot = i;
-      }
-    }
+    const selected = selectPressingAndCoverSlots(
+      actors,
+      formation,
+      strategy,
+      ballX,
+      ballY,
+      isHome
+    );
+    presserSlot = selected.presserSlot;
+    coverSlot = selected.coverSlot;
   }
 
   const ev = play?.event ?? null;
   const subType = play?.subType ?? null;
+  const rawSub = play?.rawSubType;
 
   for (let i = 0; i < actors.length; i++) {
     const a = actors[i];
@@ -1867,7 +2125,6 @@ function computeSideTargets(
     a.diveDirY = 0;
     a.diveAmount = 0;
 
-    // 1. Sent-off players walk off to touchline and stay out of active play
     if (a.isSentOff) {
       a.targetX = isHome ? 46 : 54;
       a.targetY = 102;
@@ -1880,9 +2137,13 @@ function computeSideTargets(
     a.isActivePrimary = isPrimary;
     a.isActiveSecondary = isSecondary;
 
-    // 2. Special Set-Piece Formations
     if (play && subType === 'kickoff') {
-      const k = getKickoffSlotCoord(formation, side, i, play.primarySide === 'away' ? 'away' : 'home');
+      const k = getKickoffSlotCoord(
+        formation,
+        side,
+        i,
+        play.primarySide === 'away' ? 'away' : 'home'
+      );
       a.targetX = k.x;
       a.targetY = k.y;
       a.state = isPrimary ? 'set_piece_taker' : a.isGk ? 'gk_ready' : 'idle';
@@ -1918,7 +2179,11 @@ function computeSideTargets(
       if (isPrimary && playPhase === 'execute' && localT < 0.25) a.kickPulse = 1 - localT * 4;
       continue;
     }
-    if (play && (subType === 'penalty_setup' || subType === 'penalty_goal' || subType === 'penalty_saved') && ev) {
+    if (
+      play &&
+      (subType === 'penalty_setup' || subType === 'penalty_goal' || subType === 'penalty_saved') &&
+      ev
+    ) {
       const pAttackDir: 1 | -1 = ev.lado === 'home' ? 1 : -1;
       const pTarget = getPenaltyTarget(
         a,
@@ -1964,11 +2229,14 @@ function computeSideTargets(
       const defGoalX = offAttackSide === 'home' ? 100 : 0;
       const lineX = clamp(ev.destino.x - (offAttackSide === 'home' ? 2.5 : -2.5), 16, 84);
       if (a.isGk) {
-        a.targetX = isOffAtt ? (offAttackSide === 'home' ? 10 : 90) : defGoalX + (offAttackSide === 'home' ? -6 : 6);
+        a.targetX = isOffAtt
+          ? offAttackSide === 'home'
+            ? 10
+            : 90
+          : defGoalX + (offAttackSide === 'home' ? -6 : 6);
         a.targetY = 50;
         a.state = 'gk_ready';
       } else if (!isOffAtt && a.group === 'DEF') {
-        // Defenders hold crisp flat offside trap line
         const spreadY = 24 + ((a.slotIdx - 1) % 4) * 17;
         a.targetX = lineX;
         a.targetY = clamp(spreadY, 16, 84);
@@ -1986,7 +2254,6 @@ function computeSideTargets(
       continue;
     }
     if (play && play.isDangerousFreeKick && ev) {
-      // Note: on foul/card events, ev.lado is the FOULING (defending) club! So attacking side is the opposite.
       const attackingSide = ev.lado === 'home' ? 'away' : 'home';
       const isAtt = side === attackingSide;
       const fkDir: 1 | -1 = attackingSide === 'home' ? 1 : -1;
@@ -2006,7 +2273,6 @@ function computeSideTargets(
       continue;
     }
 
-    // 3. Goal Celebration Choreography
     if (teamPhase === 'celebration' && ev) {
       const celebX = clamp(ev.origem.x + attackDir * 7, 14, 86);
       const celebY = ev.origem.y < 50 ? 12 : 88;
@@ -2025,7 +2291,7 @@ function computeSideTargets(
       }
     }
 
-    // 4. Goalkeeper Intelligent Positioning & Diving
+    // Goalkeeper attribute-aware positioning & dive reaction
     if (a.isGk) {
       const ballDistToOwnGoal = Math.abs(ballX - ownGoalX);
       const isShotAtOwnGoal =
@@ -2036,8 +2302,15 @@ function computeSideTargets(
           ev?.tipo === 'shot_post' ||
           ev?.tipo === 'shot_off');
 
-      if (isShotAtOwnGoal && ev && (playPhase === 'execute' || playPhase === 'recover')) {
-        const diveProgress = playPhase === 'execute' ? clamp(localT * 1.2, 0, 1) : 1;
+      if (rawSub === 'gk_sweep_rush' && play && play.primarySide === side && ev) {
+        const rushT = playPhase === 'execute' ? easeOutCubic(localT) : 1;
+        a.targetX = lerp(ownGoalX + attackDir * 6, ev.origem.x, rushT);
+        a.targetY = lerp(50, ev.origem.y, rushT);
+        a.state = 'gk_sweeping';
+      } else if (isShotAtOwnGoal && ev && (playPhase === 'execute' || playPhase === 'recover')) {
+        const diveSpeed = clamp(1.05 + (a.goleiro - 70) * 0.015, 0.85, 1.35);
+        const diveProgress =
+          playPhase === 'execute' ? clamp(localT * diveSpeed, 0, 1) : 1;
         const diveTargetY = clamp(ev.destino.y, 41.5, 58.5);
         const reachX = isHome ? 4.4 : 95.6;
         a.targetX = reachX;
@@ -2046,12 +2319,12 @@ function computeSideTargets(
         a.diveDirY = diveTargetY < 49.5 ? -1 : diveTargetY > 50.5 ? 1 : 0;
         a.diveAmount = easeOutCubic(diveProgress);
       } else {
-        // Sweeper-keeper depth: steps forward when team attacks high, narrows angle when ball is close
+        const sweepBonus = clamp((a.goleiro - 70) * 0.08, -1.2, 2.2);
         const sweepOut =
           ballDistToOwnGoal > 55
-            ? 8.5
+            ? 8.0 + sweepBonus
             : ballDistToOwnGoal > 30
-              ? 5.0
+              ? 4.8 + sweepBonus * 0.5
               : 2.6;
         const angleY = 50 + clamp((ballY - 50) * 0.22, -7.5, 7.5);
         a.targetX = isHome ? ownGoalX + sweepOut : ownGoalX - sweepOut;
@@ -2061,24 +2334,34 @@ function computeSideTargets(
       continue;
     }
 
-    // 5. Primary Active Event Actor (Carrier / Passer / Shooter / Fouler)
-    if (isPrimary && play && ev) {
+    // Primary active actor choreography (NOT invoked for tactic_change / swap_positions / added_time)
+    if (isPrimary && play && ev && subType !== 'tactic_change' && subType !== 'swap_positions' && subType !== 'added_time') {
       if (
         subType === 'carry_dribble' ||
         subType === 'counter_carry' ||
         subType === 'skill_dribble' ||
         subType === 'press_steal'
       ) {
+        const start = ev.actorStart ?? ev.origem;
+        const end = ev.actorEnd ?? ev.destino;
         if (playPhase === 'bridge' || playPhase === 'prepare') {
-          a.targetX = ev.origem.x;
-          a.targetY = ev.origem.y;
+          a.targetX = start.x;
+          a.targetY = start.y;
           a.state = 'sprinting';
         } else {
           const carryT = playPhase === 'execute' ? easeInOutSine(localT) : 1;
-          a.targetX = lerp(ev.origem.x, ev.destino.x, carryT);
-          a.targetY = lerp(ev.origem.y, ev.destino.y, carryT);
+          a.targetX = lerp(start.x, end.x, carryT);
+          a.targetY = lerp(start.y, end.y, carryT);
           a.state = 'carrying';
         }
+        continue;
+      }
+
+      if (subType === 'defensive_action' || subType === 'shot_blocked') {
+        const duelPt = ev.actorEnd ?? ev.origem;
+        a.targetX = clamp(duelPt.x, 4, 96);
+        a.targetY = clamp(duelPt.y, 5, 95);
+        a.state = playPhase === 'execute' ? 'tackling' : 'pressing';
         continue;
       }
 
@@ -2097,13 +2380,12 @@ function computeSideTargets(
       }
 
       if (subType === 'substitution') {
-        a.targetX = lerp(50, ev.destino.x, easeOutCubic(localT));
-        a.targetY = lerp(98, ev.destino.y, easeOutCubic(localT));
+        a.targetX = lerp(isHome ? 47.5 : 52.5, ev.destino.x, easeOutCubic(localT));
+        a.targetY = lerp(97.6, ev.destino.y, easeOutCubic(localT));
         a.state = 'jogging';
         continue;
       }
 
-      // Pass / Cross / Shot: stand at origem, plant & kick, then follow through
       const isShot =
         ev.tipo === 'goal' ||
         ev.tipo === 'shot_saved' ||
@@ -2115,7 +2397,6 @@ function computeSideTargets(
         a.state = 'carrying';
         if (playPhase === 'prepare') a.kickPulse = localT * 0.6;
       } else {
-        // Natural follow-through step in direction of pass/shot
         const dx = ev.destino.x - ev.origem.x;
         const dy = ev.destino.y - ev.origem.y;
         const len = Math.max(1, Math.hypot(dx, dy));
@@ -2130,34 +2411,37 @@ function computeSideTargets(
       continue;
     }
 
-    // 6. Secondary Active Event Actor (Pass/Cross Receiver or Press Target)
+    // Secondary actor: pass/cross receiver runs onto destino cleanly!
     if (isSecondary && play && ev && (ev.tipo === 'pass' || ev.tipo === 'cross')) {
+      const recDest = ev.receiverEnd ?? ev.destino;
+      const leadBack =
+        subType === 'through_ball' ? 6.8 : subType === 'lofted_cross' ? 5.2 : 2.8;
+      const runStart = ev.receiverStart ?? {
+        x: clamp(recDest.x - attackDir * leadBack, 5, 95),
+        y: clamp(recDest.y + (recDest.y < 50 ? 2.2 : -2.2), 6, 94),
+      };
       if (playPhase === 'bridge' || playPhase === 'prepare') {
-        // Start slightly behind destination so receiver visibly runs onto the ball!
-        const leadBack = subType === 'through_ball' ? 7.5 : subType === 'lofted_cross' ? 5.5 : 3.2;
-        a.targetX = clamp(ev.destino.x - attackDir * leadBack, 5, 95);
-        a.targetY = clamp(ev.destino.y + (ev.destino.y < 50 ? 2.5 : -2.5), 6, 94);
+        a.targetX = runStart.x;
+        a.targetY = runStart.y;
         a.state = 'sprinting';
       } else {
-        const arriveT = playPhase === 'execute' ? easeOutCubic(clamp(localT * 1.08, 0, 1)) : 1;
-        const leadBack = subType === 'through_ball' ? 7.5 : subType === 'lofted_cross' ? 5.5 : 3.2;
-        a.targetX = lerp(clamp(ev.destino.x - attackDir * leadBack, 5, 95), ev.destino.x, arriveT);
-        a.targetY = lerp(clamp(ev.destino.y + (ev.destino.y < 50 ? 2.5 : -2.5), 6, 94), ev.destino.y, arriveT);
+        // Complete run slightly BEFORE or AT execEnd so receiver is ALWAYS there when ball arrives!
+        const arriveT = playPhase === 'execute' ? easeOutCubic(clamp(localT * 1.18, 0, 1)) : 1;
+        a.targetX = lerp(runStart.x, recDest.x, arriveT);
+        a.targetY = lerp(runStart.y, recDest.y, arriveT);
         a.state = subType === 'lofted_cross' ? 'aerial_duel' : 'receiving';
       }
       continue;
     }
 
-    // 7. Dynamic Formation Morphing + Composition & 10-Man Red Card Reorganization
+    // Dynamic Formation Morphing + Role Discipline + Red-Card Line Reorganization
     const base = getBaseSlotCoord(formation, side, i);
 
-    // Check if team has a red card: reorganize surviving players into cohesive lines without leaving a hole
     let effectiveGroup = a.group;
     let reorgShiftX = 0;
     let reorgTargetY: number | null = null;
     if (manDownDeficit > 0) {
       const sentOffDef = actors.some((p) => !p.isGk && p.isSentOff && p.group === 'DEF');
-      // If a defender was sent off, the deepest surviving midfielder drops into the backline
       if (sentOffDef) {
         const dropBackCandidate = actors.find(
           (p) => !p.isGk && !p.isSentOff && (p.position === 'VOL' || p.group === 'MEI')
@@ -2167,7 +2451,6 @@ function computeSideTargets(
           reorgShiftX -= attackDir * 11;
         }
       }
-      // Re-space surviving players evenly across each tactical line so no corridor is abandoned
       const linePeers = actors.filter((p) => {
         if (p.isGk || p.isSentOff) return false;
         const pGroup =
@@ -2198,13 +2481,15 @@ function computeSideTargets(
       }
     }
 
-    // Collective composition adjustment: e.g., subbing a VOL/ZAG into an ATA slot tightens block depth
     let extraDefensiveProfiles = 0;
     let extraAttackingProfiles = 0;
     for (let k = 1; k < actors.length; k++) {
       const p = actors[k];
       if (p.isSentOff) continue;
-      if ((p.naturalPosition === 'VOL' || p.naturalGroup === 'DEF') && (p.group === 'ATA' || p.position === 'MEI')) {
+      if (
+        (p.naturalPosition === 'VOL' || p.naturalGroup === 'DEF') &&
+        (p.group === 'ATA' || p.position === 'MEI')
+      ) {
         extraDefensiveProfiles++;
       } else if (p.naturalGroup === 'ATA' && (p.group === 'MEI' || p.group === 'DEF')) {
         extraAttackingProfiles++;
@@ -2212,9 +2497,8 @@ function computeSideTargets(
     }
     const compositionShiftX = (extraAttackingProfiles - extraDefensiveProfiles) * 3.4;
 
-    // Distinct In-Possession vs Out-of-Possession Formation Morphing
     let morphX = 0;
-    let morphY = reorgTargetY !== null ? reorgTargetY : base.y;
+    const morphY = reorgTargetY !== null ? reorgTargetY : base.y;
     const isFullback = a.position === 'LD' || a.position === 'LE';
     const isWinger = a.position === 'PE' || a.position === 'PD';
     const isStriker = a.position === 'ATA';
@@ -2222,231 +2506,170 @@ function computeSideTargets(
     const isMid = effectiveGroup === 'MEI';
 
     if (hasPossession) {
-      // ATTACKING MORPH: expand width, push fullbacks/wingers high, anchor pivot for rest-defense
-      if (a.position === 'ZAG' || effectiveGroup === 'DEF') {
-        if (isFullback) {
-          morphX += attackDir * (formation === '5-3-2' || formation === '3-5-2' ? 11.5 : 7.5);
-          morphY = a.position === 'LE' ? Math.min(morphY, 13) : Math.max(morphY, 87);
-        } else {
-          morphX += attackDir * 5.0;
-          morphY = morphY < 48 ? morphY - 3.5 : morphY > 52 ? morphY + 3.5 : morphY;
-        }
+      if (effectiveGroup === 'DEF') {
+        morphX += attackDir * (isFullback ? 7.0 : 4.5);
       } else if (isHoldingMid) {
-        morphX += attackDir * 1.5;
-        morphY = lerp(morphY, 50, 0.25);
+        morphX += attackDir * 2.0;
       } else if (isMid) {
         morphX += attackDir * 6.5;
       } else if (isWinger) {
-        morphX += attackDir * 9.5;
-        morphY = a.position === 'PE' ? Math.min(morphY, 15) : Math.max(morphY, 85);
+        morphX += attackDir * 9.0;
       } else if (isStriker) {
         morphX += attackDir * 8.5;
       }
     } else {
-      // DEFENSIVE MORPH: compact horizontal block, wingers track back into midfield line, narrow channels
       if (effectiveGroup === 'DEF') {
-        morphX -= attackDir * (isFullback ? 5.5 : 4.5);
-        morphY = lerp(morphY, 50, 0.22);
+        morphX -= attackDir * (isFullback ? 5.2 : 4.4);
       } else if (isMid) {
-        morphX -= attackDir * 6.5;
-        morphY = lerp(morphY, 50, 0.24);
+        morphX -= attackDir * 6.2;
       } else if (isWinger) {
-        // Wingers drop into a defensive 4-4-2 / 4-5-1 shape out of possession!
-        morphX -= attackDir * 12.5;
-        morphY = lerp(morphY, 50, 0.18);
+        morphX -= attackDir * 10.5;
       } else if (isStriker) {
-        morphX -= attackDir * 9.0;
-        morphY = lerp(morphY, 50, 0.28);
+        morphX -= attackDir * 7.5;
       }
     }
 
-    // Shift base formation dynamically around ball x & y with compacting + GameModel identity
     const relFromMid = base.x + morphX + reorgShiftX - 50;
-    let tx = 50 + relFromMid * compactX;
-    let ty = 50 + (morphY - 50) * widthFactor;
+    const baseTx0 = 50 + relFromMid * strategy.compactX;
+    const baseTy0 = 50 + (morphY - 50) * strategy.widthFactor;
 
-    // Ball-following vertical shift (bounded so lines move cohesively, never teleporting)
     const ballShiftX = (smoothedBallX - 50) * 0.44;
     const phasePush =
       teamPhase === 'counter_attack'
         ? attackDir * 10.5
         : teamPhase === 'organized_attack'
-          ? attackDir * 5.2
+          ? attackDir * 5.0
           : teamPhase === 'transition_attack'
             ? attackDir * 4.5
             : teamPhase === 'high_press'
-              ? attackDir * 5.0
+              ? attackDir * 5.2
               : teamPhase === 'low_block'
-                ? -attackDir * 9.0
+                ? -attackDir * 8.6
                 : teamPhase === 'transition_defense'
-                  ? -attackDir * 6.8
-                  : -attackDir * 3.0;
+                  ? -attackDir * 6.5
+                  : -attackDir * 2.8;
 
-    tx +=
+    const baseTx =
+      baseTx0 +
       ballShiftX +
       phasePush +
-      attackDir * (postureShift * 0.72 + modelLineShift * 0.76 + compositionShiftX);
-    ty += lateralSlide;
+      attackDir * (strategy.lineShiftX * 0.82 + compositionShiftX);
+    const baseTy = baseTy0 + lateralSlide;
 
-    let actorState: ActorState = 'jogging';
+    const roleMove = hasPossession
+      ? computeOffensiveRoleMovement({
+          actor: a,
+          teammates: actors,
+          oppActors,
+          formation,
+          posture,
+          model,
+          strategy,
+          isCounterAttack: teamPhase === 'counter_attack',
+          isHome,
+          ballX,
+          ballY,
+          baseTx,
+          baseTy,
+        })
+      : computeDefensiveRoleMovement({
+          actor: a,
+          oppActors,
+          formation,
+          posture,
+          model,
+          strategy,
+          teamPhase,
+          isHome,
+          ballX,
+          ballY,
+          ballVx,
+          ballVy,
+          presserSlot,
+          coverSlot,
+          isPressStealExec:
+            Boolean(play && subType === 'press_steal' && playPhase === 'execute'),
+          baseTx,
+          baseTy,
+        });
 
-    // Role-specific intelligent off-ball runs
-    if (hasPossession) {
-      // Overlapping fullback on ball side (especially for Jogada pelas pontas / Atacar)
-      if (isFullback) {
-        const sameFlank = (a.position === 'LE' && ballY < 45) || (a.position === 'LD' && ballY > 55);
-        if (sameFlank && (model === 'Jogada pelas pontas' || posture === 'Atacar' || teamPhase === 'organized_attack')) {
-          tx += attackDir * (model === 'Jogada pelas pontas' ? 12 : 7.5);
-          ty = a.position === 'LE' ? Math.min(ty, 12) : Math.max(ty, 88);
-          actorState = 'sprinting';
-        } else {
-          // Weak-side fullback tucks in as rest-defense cover
-          ty = lerp(ty, 50, 0.22);
-          tx -= attackDir * 3.5;
-        }
-      }
+    a.targetX = clamp(roleMove.tx, 5.5, 94.5);
+    a.targetY = clamp(roleMove.ty, 4.5, 95.5);
+    a.state = roleMove.state;
+  }
 
-      // Winger width & back-post infiltration (applies to ANY player assigned to PE/PD slot, e.g. LE moved to PE!)
-      if (isWinger) {
-        const ballInFinalThird = isHome ? ballX > 64 : ballX < 36;
-        const ballOnOtherSide = (a.position === 'PE' && ballY > 58) || (a.position === 'PD' && ballY < 42);
-        if (ballInFinalThird && ballOnOtherSide) {
-          tx = isHome ? clamp(tx + 10, 74, 92) : clamp(tx - 10, 8, 26);
-          ty = a.position === 'PE' ? 35 : 65;
-          actorState = 'sprinting';
-        } else if (model === 'Jogada pelas pontas') {
-          ty = a.position === 'PE' ? 10 : 90;
-          tx += attackDir * 5;
-        }
-      }
-
-      // Striker pinning center-backs or darting in behind on counters/long balls
-      if (isStriker) {
-        if (a.naturalPosition === 'VOL' || a.naturalGroup === 'DEF') {
-          // Defensive player filling in up front drops slightly deeper to link play & shield midfield
-          tx -= attackDir * 7.5;
-          actorState = 'jogging';
-        } else if (teamPhase === 'counter_attack' || model === 'Bola longa' || model === 'Contra-ataque') {
-          tx += attackDir * 11;
-          actorState = 'sprinting';
-        } else if (isHome ? ballX > 64 : ballX < 36) {
-          tx = isHome ? clamp(ballX + 9, 76, 93) : clamp(ballX - 9, 7, 24);
-          ty = lerp(ty, 50 + (ballY > 50 ? -9 : 9), 0.45);
-          actorState = 'sprinting';
-        }
-      }
-
-      // Midfielders create passing triangles / Zone 14 support
-      if (isMid) {
-        if (model === 'Posse de bola') {
-          const dxB = tx - ballX;
-          const dyB = ty - ballY;
-          const dB = Math.hypot(dxB, dyB);
-          if (dB > 22) {
-            tx = lerp(tx, ballX + (dxB / dB) * 15, 0.35);
-            ty = lerp(ty, ballY + (dyB / dB) * 15, 0.35);
-          }
-        } else if (model === 'Chute de fora' && (a.position === 'MEI' || a.position === 'MC')) {
-          const zone14X = isHome ? 74 : 26;
-          if (isHome ? ballX > 55 : ballX < 45) {
-            tx = lerp(tx, zone14X, 0.45);
-            ty = lerp(ty, 50 + (a.slotIdx % 2 === 0 ? -10 : 10), 0.35);
-          }
-        }
-      }
-
-      // Center-backs split slightly in build-up, hold high line in sustained attack
-      if (a.position === 'ZAG') {
-        const ownThird = isHome ? ballX < 40 : ballX > 60;
-        if (ownThird && model === 'Posse de bola') {
-          ty += a.slotIdx === 2 ? -5 : 5;
-        }
-      }
-    } else {
-      // OUT OF POSSESSION: Pressing, Cover, Compactness & Tracking Back
-      if (i === presserSlot) {
-        const goalSideX = ballX - attackDir * 2.8;
-        const goalSideY = ballY + (50 - ballY) * 0.08;
-        tx = clamp(goalSideX, 6, 94);
-        ty = clamp(goalSideY, 6, 94);
-        actorState =
-          play && subType === 'press_steal' && playPhase === 'execute'
-            ? 'tackling'
-            : 'pressing';
-      } else if (i === coverSlot) {
-        tx = lerp(ballX, ownGoalX, 0.28);
-        ty = lerp(ballY, 50, 0.25);
-        actorState = 'marking';
-      } else if (teamPhase === 'transition_defense') {
-        tx = lerp(tx, ownGoalX, 0.26);
-        ty = lerp(ty, 50, 0.22);
-        actorState = 'tracking_back';
-      } else if (teamPhase === 'high_press' && (effectiveGroup === 'ATA' || effectiveGroup === 'MEI')) {
-        const oppRef = oppActors[Math.min(oppActors.length - 1, Math.max(1, 10 - i))];
-        if (oppRef && !oppRef.isSentOff) {
-          tx = lerp(tx, oppRef.x - attackDir * 2.5, 0.45);
-          ty = lerp(ty, oppRef.y, 0.42);
-        }
-        actorState = 'pressing';
-      } else {
-        if (effectiveGroup === 'DEF') {
-          const maxLineX = isHome ? Math.min(46, ballX - 8) : Math.max(54, ballX + 8);
-          tx = isHome ? Math.min(tx, maxLineX) : Math.max(tx, maxLineX);
-          ty = lerp(ty, 50 + (ballY - 50) * 0.42, 0.24);
-          actorState = 'marking';
-        } else if (effectiveGroup === 'MEI') {
-          ty = lerp(ty, 50 + (ballY - 50) * 0.35, 0.2);
-          actorState = 'marking';
-        }
-      }
-    }
-
-    // Clamp cleanly inside pitch playing boundaries
-    a.targetX = clamp(tx, 5.5, 94.5);
-    a.targetY = clamp(ty, 4.5, 95.5);
-    a.state = actorState;
+  // Structural Formation Integrity Pass: CB line alignment, sector order & off-ball spatial separation
+  if (
+    teamPhase !== 'stoppage' &&
+    teamPhase !== 'set_piece_attack' &&
+    teamPhase !== 'set_piece_defense' &&
+    teamPhase !== 'celebration'
+  ) {
+    enforceFormationStructureAndSpacing(actors, strategy, isHome, hasPossession);
   }
 }
 
 // ============================================================================
-// Physics Integrator: Acceleration, Deceleration, Max Speed & Separation
+// Attribute- & Stamina-Driven Kinematics Integrator
 // ============================================================================
 
-function getActorMaxSpeed(actor: PitchActorState): number {
+export function getActorMaxSpeed(actor: PitchActorState): number {
   if (actor.isSentOff) return 11;
   if (actor.isGk) {
-    if (actor.state === 'gk_diving') return 26;
-    if (actor.state === 'gk_sweeping') return 17;
-    return 13.5;
+    const gkMod = clamp(0.86 + ((actor.goleiro - 50) / 50) * 0.24, 0.82, 1.15);
+    if (actor.state === 'gk_diving') return 25.5 * gkMod;
+    if (actor.state === 'gk_sweeping') return 16.8 * gkMod;
+    return 13.5 * gkMod;
   }
-  // Fatigue softly reduces top sprint speed late in the match
-  const staminaMod = 0.88 + (actor.stamina / 100) * 0.14;
+
+  // Real physical differentiation from pace (ritmo), stamina, and slot compatibility!
+  const paceMod = clamp(0.8 + ((actor.ritmo - 55) / 45) * 0.34, 0.78, 1.18);
+  const staminaMod = clamp(0.72 + (actor.stamina / 100) * 0.32, 0.72, 1.04);
+  const posPenalty = actor.slotCompatibility < actor.overall - 10 ? 0.94 : 1.0;
+
+  // Dribble agility boosts carrying speed; defense boosts pressing speed
+  const stateSkillMod =
+    actor.state === 'carrying'
+      ? clamp(0.9 + ((actor.drible - 60) / 40) * 0.16, 0.88, 1.1)
+      : actor.state === 'pressing' || actor.state === 'tackling' || actor.state === 'marking'
+        ? clamp(0.9 + ((actor.defesa - 60) / 40) * 0.14, 0.88, 1.08)
+        : 1.0;
+
+  let baseSpeed = 11.5;
   switch (actor.state) {
     case 'sprinting':
     case 'tracking_back':
     case 'aerial_duel':
-      return 23.5 * staminaMod;
+      baseSpeed = 23.8;
+      break;
     case 'carrying':
     case 'pressing':
     case 'receiving':
     case 'tackling':
     case 'celebrating':
-      return 21.5 * staminaMod;
+      baseSpeed = 21.5;
+      break;
     case 'set_piece_taker':
-      return 25.5 * staminaMod;
+      baseSpeed = 25.0;
+      break;
     case 'passing':
     case 'shooting':
-      return 18.5 * staminaMod;
+      baseSpeed = 18.5;
+      break;
     case 'marking':
     case 'set_piece_wall':
-      return 16.5 * staminaMod;
+      baseSpeed = 16.5;
+      break;
     case 'jogging':
-      return 14.5 * staminaMod;
+      baseSpeed = 14.5;
+      break;
     case 'injured':
       return 4.0;
     default:
-      return 11.5 * staminaMod;
+      baseSpeed = 11.5;
   }
+
+  return baseSpeed * paceMod * staminaMod * posPenalty * stateSkillMod;
 }
 
 function stepActorKinematics(
@@ -2462,7 +2685,6 @@ function stepActorKinematics(
     const dist = Math.hypot(dx, dy);
 
     const maxSpeed = getActorMaxSpeed(a);
-    // Arrival braking zone: smoothly decelerate as actor approaches target (arrive steering!)
     const slowingRadius = 4.6;
     const desiredSpeed =
       dist < 0.12
@@ -2474,12 +2696,13 @@ function stepActorKinematics(
     const desiredVx = dist > 0.001 ? (dx / dist) * desiredSpeed : 0;
     const desiredVy = dist > 0.001 ? (dy / dist) * desiredSpeed : 0;
 
-    // Bounded acceleration & stronger braking deceleration (physical inertia — zero instant snaps!)
     const dvx = desiredVx - a.vx;
     const dvy = desiredVy - a.vy;
     const dvMag = Math.hypot(dvx, dvy);
     const isBraking = desiredSpeed < Math.hypot(a.vx, a.vy);
-    const accelLimit = (isBraking ? 52 : 36) * dt;
+    const comp = computeTacticalCompetencies(a);
+    const agilMod = clamp(0.76 + comp.accelScore * 0.44 + comp.dribbleTechScore * 0.08, 0.78, 1.24);
+    const accelLimit = (isBraking ? 54 : 36 * agilMod) * (0.82 + (a.stamina / 100) * 0.22) * dt;
 
     if (dvMag > accelLimit && dvMag > 0.0001) {
       const scale = accelLimit / dvMag;
@@ -2494,7 +2717,6 @@ function stepActorKinematics(
       a.vy = desiredVy;
     }
 
-    // Hard speed cap invariant (guarantees zero teleportation under any dt/input)
     const speed = Math.hypot(a.vx, a.vy);
     if (speed > maxSpeed && speed > 0.0001) {
       a.vx = (a.vx / speed) * maxSpeed;
@@ -2504,7 +2726,6 @@ function stepActorKinematics(
     a.x += a.vx * dt;
     a.y += a.vy * dt;
 
-    // Keep active players within pitch apron; allow sent-off players to step off bottom touchline
     if (!a.isSentOff) {
       a.x = clamp(a.x, 1.2, 98.8);
       a.y = clamp(a.y, 1.8, 98.2);
@@ -2516,35 +2737,42 @@ function stepActorKinematics(
     const finalSpeed = Math.hypot(a.vx, a.vy);
     a.speedNorm = clamp(finalSpeed / 22, 0, 1);
 
-    // Natural stride cycle proportional to actual ground speed
     if (finalSpeed > 0.7) {
       a.stridePhase = (a.stridePhase + finalSpeed * dt * 1.15) % (Math.PI * 2);
     }
 
-    // Smooth body orientation (face sprint direction when running fast, otherwise orient toward ball!)
     const ballAngle = Math.atan2(ballY - a.y, ballX - a.x);
-    const moveAngle = finalSpeed > 2.8 ? Math.atan2(a.vy, a.vx) : ballAngle;
+    const moveAngle = finalSpeed > 1.05 ? Math.atan2(a.vy, a.vx) : ballAngle;
+    const isKickingAction =
+      a.state === 'passing' || a.state === 'shooting' || a.kickPulse > 0.05;
     const targetFacing =
-      a.isGk || a.state === 'marking' || a.state === 'set_piece_wall' || a.state === 'idle'
+      a.isGk ||
+      a.state === 'marking' ||
+      a.state === 'set_piece_wall' ||
+      a.state === 'idle' ||
+      a.state === 'receiving' ||
+      isKickingAction
         ? ballAngle
         : a.state === 'carrying' || a.state === 'sprinting' || a.state === 'tracking_back'
           ? moveAngle
-          : turnAngleTowards(moveAngle, ballAngle, 0.65);
+          : turnAngleTowards(moveAngle, ballAngle, finalSpeed > 4.5 ? 0.22 : 0.42);
 
-    a.facing = turnAngleTowards(a.facing, targetFacing, 9.5 * dt);
+    const turnRate =
+      a.isGk || a.state === 'receiving' || isKickingAction ? 11.5 : 7.8;
+    a.facing = turnAngleTowards(a.facing, targetFacing, turnRate * dt);
   }
 }
 
-/** Multi-pass soft separation so players never stack/overlap awkwardly */
 function resolvePlayerCollisions(
   homeActors: PitchActorState[],
   awayActors: PitchActorState[],
   isPackedSetPiece: boolean
 ) {
   const all = [...homeActors, ...awayActors];
-  const minSpacing = isPackedSetPiece ? 2.45 : 3.05;
+  const teammateMin = isPackedSetPiece ? 2.65 : 3.75;
+  const opponentMin = isPackedSetPiece ? 2.45 : 3.25;
 
-  for (let iter = 0; iter < 3; iter++) {
+  for (let iter = 0; iter < 4; iter++) {
     for (let i = 0; i < all.length; i++) {
       const a = all[i];
       if (a.isSentOff) continue;
@@ -2552,22 +2780,28 @@ function resolvePlayerCollisions(
         const b = all[j];
         if (b.isSentOff) continue;
         const involvesGk = a.isGk || b.isGk;
-        // Enforce extra clearance around goalkeepers so strikers never stand on top of the GK disc
         const required = involvesGk
-          ? 3.65
+          ? 4.0
           : a.side === b.side
-            ? minSpacing
-            : minSpacing * 0.92;
+            ? teammateMin
+            : opponentMin;
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.hypot(dx, dy);
         if (dist < required) {
-          const nx = dist > 0.001 ? dx / dist : (i % 2 === 0 ? 1 : -1);
-          const ny = dist > 0.001 ? dy / dist : (j % 2 === 0 ? 1 : -1);
+          const nx = dist > 0.001 ? dx / dist : i % 2 === 0 ? 1 : -1;
+          const ny = dist > 0.001 ? dy / dist : j % 2 === 0 ? 1 : -1;
           const overlap = (required - dist) * 0.5;
-          // Goalkeepers, active ball carrier, and set-piece wall yield much less than bystanders
-          const weightA = a.isGk ? 0.08 : a.isActivePrimary || a.state === 'set_piece_wall' ? 0.25 : 0.5;
-          const weightB = b.isGk ? 0.08 : b.isActivePrimary || b.state === 'set_piece_wall' ? 0.25 : 0.5;
+          const weightA = a.isGk
+            ? 0.08
+            : a.isActivePrimary || a.state === 'set_piece_wall'
+              ? 0.25
+              : 0.5;
+          const weightB = b.isGk
+            ? 0.08
+            : b.isActivePrimary || b.state === 'set_piece_wall'
+              ? 0.25
+              : 0.5;
           const sumW = weightA + weightB;
           a.x = clamp(a.x - nx * overlap * (weightA / sumW) * 2, 1.2, 98.8);
           a.y = clamp(a.y - ny * overlap * (weightA / sumW) * 2, 1.8, 98.2);
@@ -2578,10 +2812,6 @@ function resolvePlayerCollisions(
     }
   }
 }
-
-// ============================================================================
-// Broadcast Aerial Camera Controller (Critically Damped Spring + Look-Ahead)
-// ============================================================================
 
 function stepBroadcastCamera(
   cam: PitchCameraState,
@@ -2597,7 +2827,6 @@ function stepBroadcastCamera(
   let targetY = 50;
 
   if (cameraMode === 'fm_full') {
-    // Classic Football Manager 2D full-pitch tactical overview: all 22 players visible simultaneously!
     if (isReplay) {
       targetZoom = 1.18;
       targetX = clamp(50 + (ball.x - 50) * 0.42, 28, 72);
@@ -2608,7 +2837,6 @@ function stepBroadcastCamera(
       targetY = 50;
     }
   } else {
-    // Broadcast zoom mode (optional)
     const leadX = clamp(ball.vx * 0.16, -6, 6);
     const leadY = clamp(ball.vy * 0.14, -5, 5);
     const inFinalThird = ball.x > 74 || ball.x < 26;
@@ -2622,8 +2850,13 @@ function stepBroadcastCamera(
 
     targetZoom = 1.04;
     if (isReplay) targetZoom = 1.28;
-    else if (play?.subType === 'penalty_setup' || play?.subType === 'penalty_goal' || play?.subType === 'penalty_saved') targetZoom = 1.26;
-    else if (play?.subType === 'corner_kick') targetZoom = 1.2;
+    else if (
+      play?.subType === 'penalty_setup' ||
+      play?.subType === 'penalty_goal' ||
+      play?.subType === 'penalty_saved'
+    ) {
+      targetZoom = 1.26;
+    } else if (play?.subType === 'corner_kick') targetZoom = 1.2;
     else if (isGoalDrama && (phase === 'execute' || phase === 'recover')) targetZoom = 1.24;
     else if (isBoxAction) targetZoom = 1.18;
     else if (inFinalThird) targetZoom = 1.12;
@@ -2639,7 +2872,8 @@ function stepBroadcastCamera(
 
   const ax = omega * omega * (targetX - cam.x) - damping * cam.vx;
   const ay = omega * omega * (targetY - cam.y) - damping * cam.vy;
-  const az = (omega * 0.85) * (omega * 0.85) * (targetZoom - cam.zoom) - (damping * 0.85) * cam.vZoom;
+  const az =
+    omega * 0.85 * (omega * 0.85) * (targetZoom - cam.zoom) - damping * 0.85 * cam.vZoom;
 
   cam.vx += ax * dt;
   cam.vy += ay * dt;
@@ -2651,26 +2885,22 @@ function stepBroadcastCamera(
 }
 
 // ============================================================================
-// Master Simulation Step Function (Pure & Deterministically Testable)
+// Master Simulation Step Function
 // ============================================================================
 
 export function stepPitchSimulation(
   state: PitchSimulationState,
   input: PitchSimulationInput
 ): PitchSimulationState {
-  const dt = clamp(input.dt, 0.001, 0.05);
+  const dt = clamp(input.dt, 0.001, 0.06);
   state.elapsed += dt;
 
-  // 1. Update disciplinary tracking from visibleEvents (red cards / yellow cards)
   if (input.visibleEvents) {
     state.sentOffIds.clear();
     state.yellowedIds.clear();
     for (const ev of input.visibleEvents) {
-      if (ev.tipo === 'red_card' && ev.playerId) {
-        state.sentOffIds.add(ev.playerId);
-      } else if (ev.tipo === 'yellow_card' && ev.playerId) {
-        state.yellowedIds.add(ev.playerId);
-      }
+      if (ev.tipo === 'red_card' && ev.playerId) state.sentOffIds.add(ev.playerId);
+      else if (ev.tipo === 'yellow_card' && ev.playerId) state.yellowedIds.add(ev.playerId);
     }
   } else if (input.activeEvent) {
     if (input.activeEvent.tipo === 'red_card' && input.activeEvent.playerId) {
@@ -2683,7 +2913,6 @@ export function stepPitchSimulation(
   const curMinute = input.activeEvent?.minuto ?? state.lastEventMinute;
   state.lastEventMinute = curMinute;
 
-  // 2. Sync lineup names, roles, stamina, cards & red-card status (preserving kinematic identity!)
   syncRosterMetadata(
     state.homeActors,
     input.homeFormation,
@@ -2705,7 +2934,6 @@ export function stepPitchSimulation(
     state.elapsed
   );
 
-  // 3. Event Queue & Seamless Play Script Switching
   if (input.activeEvent && input.activeEvent.id !== state.lastEventId) {
     state.lastEventId = input.activeEvent.id;
     const attModel =
@@ -2713,8 +2941,12 @@ export function stepPitchSimulation(
     const nextPlay = buildChoreographedPlay(input.activeEvent, state, attModel);
     state.activePlay = nextPlay;
 
-    // Update possession ownership (note: on fouls/cards, ev.lado is the defending fouler!)
     if (
+      input.activeEvent.possessionSide === 'home' ||
+      input.activeEvent.possessionSide === 'away'
+    ) {
+      state.lastPossession = input.activeEvent.possessionSide;
+    } else if (
       input.activeEvent.tipo === 'foul' ||
       input.activeEvent.tipo === 'yellow_card' ||
       input.activeEvent.tipo === 'red_card'
@@ -2726,7 +2958,6 @@ export function stepPitchSimulation(
     }
   }
 
-  // 4. Evaluate Active Play Phase & Ball Trajectory
   const play = state.activePlay;
   const progress = clamp(input.eventProgress, 0, 1);
   let phase: PlayPhase = 'prepare';
@@ -2752,14 +2983,19 @@ export function stepPitchSimulation(
           ? state.awayActors[play.secondarySlot]
           : null;
 
-    const evalBall = evaluateBallTrajectory(play, phase, localT, primaryActor, secondaryActor, state.elapsed);
+    const evalBall = evaluateBallTrajectory(
+      play,
+      phase,
+      localT,
+      primaryActor,
+      secondaryActor,
+      state.elapsed
+    );
 
-    // Smooth ball velocity tracking (for spin, camera look-ahead & motion streak)
     const prevX = state.ball.x;
     const prevY = state.ball.y;
     const prevZ = state.ball.z;
 
-    // Rate-limit ball frame step slightly during sudden progress seeks so visual never teleports
     const maxBallStep = 145 * dt;
     const rawDx = evalBall.x - prevX;
     const rawDy = evalBall.y - prevY;
@@ -2780,7 +3016,6 @@ export function stepPitchSimulation(
     const ballSpeed = Math.hypot(state.ball.vx, state.ball.vy);
     state.ball.spin = (state.ball.spin + ballSpeed * dt * 0.45) % (Math.PI * 2);
 
-    // Bounce turf ripple
     if (evalBall.justBounced) {
       state.ball.bounceRipple = { x: state.ball.x, y: state.ball.y, life: 1.0 };
     } else if (state.ball.bounceRipple) {
@@ -2788,7 +3023,6 @@ export function stepPitchSimulation(
       if (state.ball.bounceRipple.life <= 0) state.ball.bounceRipple = null;
     }
 
-    // Ball motion trail on fast passes/shots
     if (ballSpeed > 18 && phase === 'execute') {
       state.ball.trail.push({ x: state.ball.x, y: state.ball.y, z: state.ball.z, alpha: 0.72 });
       if (state.ball.trail.length > 12) state.ball.trail.shift();
@@ -2798,7 +3032,6 @@ export function stepPitchSimulation(
       if (state.ball.trail[i].alpha <= 0) state.ball.trail.splice(i, 1);
     }
 
-    // Goal net ripple physics
     if (evalBall.hitGoalNet && play.goalNetSide === 'away') {
       state.netRippleRight.intensity = Math.max(state.netRippleRight.intensity, 1.0);
       state.netRippleRight.impactY = clamp(state.ball.y, 43, 57);
@@ -2807,8 +3040,8 @@ export function stepPitchSimulation(
       state.netRippleLeft.impactY = clamp(state.ball.y, 43, 57);
     }
 
-    // Pass/shot subtle ground preview cue (EA FC style, non-cluttered)
     if (
+      !isAdministrativeEvent(play.event) &&
       (play.event.tipo === 'pass' ||
         play.event.tipo === 'cross' ||
         play.event.tipo === 'corner' ||
@@ -2834,22 +3067,18 @@ export function stepPitchSimulation(
       state.passCue = null;
     }
 
-    // On-pitch broadcast micro-cue (card above player, woodwork ping, whistle ring)
     state.effectCue = buildEffectCue(play, phase, localT);
   }
 
-  // Decay net ripples smoothly
   state.netRippleLeft.intensity = Math.max(0, state.netRippleLeft.intensity - dt * 1.45);
   state.netRippleRight.intensity = Math.max(0, state.netRippleRight.intensity - dt * 1.45);
 
-  // Smooth ball reference for team formation shifts so teams transition gradually without sudden jolts
   const smoothRate = clamp(dt * 2.8, 0, 1);
   state.smoothedBallX = lerp(state.smoothedBallX, clamp(state.ball.x, 4, 96), smoothRate);
   state.smoothedBallY = lerp(state.smoothedBallY, clamp(state.ball.y, 4, 96), smoothRate);
   const targetMom = state.lastPossession === 'home' ? 1 : -1;
   state.possessionMomentum = lerp(state.possessionMomentum, targetMom, clamp(dt * 2.2, 0, 1));
 
-  // 5. Determine Live Team Tactical Phases
   const phases = determineTeamPhases(
     play,
     phase,
@@ -2861,7 +3090,6 @@ export function stepPitchSimulation(
   state.homePhase = phases.homePhase;
   state.awayPhase = phases.awayPhase;
 
-  // 6. Compute Coordinated Off-Ball & Tactical Targets for Both Sides
   computeSideTargets(
     state.homeActors,
     state.awayActors,
@@ -2877,7 +3105,9 @@ export function stepPitchSimulation(
     state.ball.y,
     state.smoothedBallX,
     state.smoothedBallY,
-    state.lastPossession
+    state.lastPossession,
+    state.ball.vx,
+    state.ball.vy
   );
 
   computeSideTargets(
@@ -2895,10 +3125,11 @@ export function stepPitchSimulation(
     state.ball.y,
     state.smoothedBallX,
     state.smoothedBallY,
-    state.lastPossession
+    state.lastPossession,
+    state.ball.vx,
+    state.ball.vy
   );
 
-  // 7. Integrate Physically Bounded Kinematics & Anti-Overlap Separation
   stepActorKinematics(state.homeActors, state.ball.x, state.ball.y, dt);
   stepActorKinematics(state.awayActors, state.ball.x, state.ball.y, dt);
 
@@ -2909,7 +3140,6 @@ export function stepPitchSimulation(
       play.isDangerousFreeKick);
   resolvePlayerCollisions(state.homeActors, state.awayActors, isPackedSetPiece);
 
-  // 8. Step Smooth Aerial Camera (defaults to FM Classic full-pitch top-down)
   stepBroadcastCamera(
     state.camera,
     state.ball,
@@ -2923,49 +3153,489 @@ export function stepPitchSimulation(
   return state;
 }
 
+// ============================================================================
+// Frame-Rate-Independent Deterministic Timeline Evaluator (Multiplayer Sync)
+// ============================================================================
+
+export function clonePitchSimulationState(s: PitchSimulationState): PitchSimulationState {
+  return {
+    ...s,
+    homeActors: s.homeActors.map((a) => ({ ...a })),
+    awayActors: s.awayActors.map((a) => ({ ...a })),
+    ball: {
+      ...s.ball,
+      trail: s.ball.trail.map((t) => ({ ...t })),
+      bounceRipple: s.ball.bounceRipple ? { ...s.ball.bounceRipple } : null,
+    },
+    camera: { ...s.camera },
+    activePlay: s.activePlay
+      ? {
+          ...s.activePlay,
+          bridgeOrigin: { ...s.activePlay.bridgeOrigin },
+          releaseOrigin: s.activePlay.releaseOrigin ? { ...s.activePlay.releaseOrigin } : null,
+          reboundTarget: s.activePlay.reboundTarget ? { ...s.activePlay.reboundTarget } : null,
+          cornerSpot: s.activePlay.cornerSpot ? { ...s.activePlay.cornerSpot } : null,
+        }
+      : null,
+    netRippleLeft: { ...s.netRippleLeft },
+    netRippleRight: { ...s.netRippleRight },
+    effectCue: s.effectCue ? { ...s.effectCue } : null,
+    sentOffIds: new Set(s.sentOffIds),
+    yellowedIds: new Set(s.yellowedIds),
+    passCue: s.passCue ? { ...s.passCue } : null,
+  };
+}
+
+export function interpolatePitchStates(
+  a: PitchSimulationState,
+  b: PitchSimulationState,
+  rawAlpha: number
+): PitchSimulationState {
+  const t = clamp(rawAlpha, 0, 1);
+  if (t <= 0.001) return a;
+  if (t >= 0.999) return b;
+
+  const interpActors = (listA: PitchActorState[], listB: PitchActorState[]) =>
+    listB.map((actB, idx) => {
+      const actA = listA[idx];
+      if (!actA || actA.playerId !== actB.playerId) return { ...actB };
+      return {
+        ...actB,
+        x: lerp(actA.x, actB.x, t),
+        y: lerp(actA.y, actB.y, t),
+        vx: lerp(actA.vx, actB.vx, t),
+        vy: lerp(actA.vy, actB.vy, t),
+        facing: lerpAngle(actA.facing, actB.facing, t),
+        speedNorm: lerp(actA.speedNorm, actB.speedNorm, t),
+        kickPulse: lerp(actA.kickPulse, actB.kickPulse, t),
+        diveAmount: lerp(actA.diveAmount, actB.diveAmount, t),
+      };
+    });
+
+  return {
+    ...b,
+    elapsed: lerp(a.elapsed, b.elapsed, t),
+    homeActors: interpActors(a.homeActors, b.homeActors),
+    awayActors: interpActors(a.awayActors, b.awayActors),
+    ball: {
+      ...b.ball,
+      x: lerp(a.ball.x, b.ball.x, t),
+      y: lerp(a.ball.y, b.ball.y, t),
+      z: lerp(a.ball.z, b.ball.z, t),
+    },
+    camera: {
+      ...b.camera,
+      x: lerp(a.camera.x, b.camera.x, t),
+      y: lerp(a.camera.y, b.camera.y, t),
+      zoom: lerp(a.camera.zoom, b.camera.zoom, t),
+    },
+  };
+}
+
+export interface TimelinePitchContext {
+  matchKey: string;
+  events: MatchEvent[];
+  initialHome: InitialTeamLineupSpec;
+  initialAway: InitialTeamLineupSpec;
+  isReplay?: boolean;
+  cameraMode?: 'fm_full' | 'broadcast';
+}
+
+interface TimelineSlice {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  homeTeam: ResolvedTeamPitchState;
+  awayTeam: ResolvedTeamPitchState;
+}
+
+/**
+ * Pure, FPS-independent deterministic pitch timeline evaluator.
+ * Stepping at canonical FIXED_PITCH_DT (20 Hz) ensures that:
+ * - Devices running at 30fps, 60fps, or 144fps see the EXACT same coordinates at the same match instant.
+ * - Late joiners, tab reloaders, and backgrounded tabs reconstruct bit-identical pitch state.
+ */
+export class DeterministicPitchEvaluator {
+  private readonly key: string;
+  private readonly events: MatchEvent[];
+  private readonly slices: TimelineSlice[] = [];
+  private readonly isReplay: boolean;
+  private readonly cameraMode: 'fm_full' | 'broadcast';
+  private readonly initialHome: InitialTeamLineupSpec;
+  private readonly initialAway: InitialTeamLineupSpec;
+
+  private simState: PitchSimulationState;
+  private currentTick = 0;
+  private cachedPrevTick = -1;
+  private cachedPrevState: PitchSimulationState | null = null;
+  private cachedNextTick = -1;
+  private cachedNextState: PitchSimulationState | null = null;
+
+  constructor(ctx: TimelinePitchContext) {
+    this.key = ctx.matchKey;
+    this.events = ctx.events;
+    this.isReplay = Boolean(ctx.isReplay);
+    this.cameraMode = ctx.cameraMode ?? 'fm_full';
+    this.initialHome = ctx.initialHome;
+    this.initialAway = ctx.initialAway;
+
+    const homeInit = buildInitialResolvedTeam(ctx.initialHome);
+    const awayInit = buildInitialResolvedTeam(ctx.initialAway);
+    this.simState = createInitialPitchState(
+      homeInit.formation,
+      awayInit.formation,
+      homeInit.onPitch,
+      awayInit.onPitch
+    );
+
+    // Precompute authoritative lineup + timing per event index in O(N)
+    let cursorSec = 0;
+    const rollingHome = buildInitialResolvedTeam(ctx.initialHome);
+    const rollingAway = buildInitialResolvedTeam(ctx.initialAway);
+    const homeById = new Map(ctx.initialHome.squad.map((p) => [p.id, p]));
+    const awayById = new Map(ctx.initialAway.squad.map((p) => [p.id, p]));
+
+    for (let i = 0; i < ctx.events.length; i++) {
+      const ev = ctx.events[i];
+      if (ev.lado === 'home' || ev.lado === 'away') {
+        const team = ev.lado === 'home' ? rollingHome : rollingAway;
+        const squadById = ev.lado === 'home' ? homeById : awayById;
+        const tc = ev.tacticalChange;
+        if (ev.tipo === 'tactic_change') {
+          if (tc?.formation) team.formation = tc.formation;
+          if (tc?.model) team.model = tc.model;
+          if (tc?.posture) team.posture = tc.posture;
+        } else if (ev.tipo === 'swap_positions') {
+          const sA = tc?.swapSlotA;
+          const sB = tc?.swapSlotB;
+          if (
+            sA !== undefined &&
+            sB !== undefined &&
+            sA >= 0 &&
+            sB >= 0 &&
+            sA < team.onPitch.length &&
+            sB < team.onPitch.length &&
+            sA !== sB
+          ) {
+            const tmp = team.onPitch[sA];
+            team.onPitch[sA] = team.onPitch[sB];
+            team.onPitch[sB] = tmp;
+          }
+        } else if (ev.tipo === 'substitution' && team.subsUsed < 5) {
+          const inId = tc?.playerInId ?? ev.playerId;
+          const outId = tc?.playerOutId ?? ev.secondaryPlayerId;
+          if (inId && outId) {
+            const outIdx = team.onPitch.findIndex((p) => p.id === outId);
+            const inIdx = team.bench.findIndex((p) => p.id === inId);
+            const inPlayer = inIdx !== -1 ? team.bench[inIdx] : squadById.get(inId);
+            if (outIdx !== -1 && inPlayer) {
+              team.onPitch[outIdx] = inPlayer;
+              if (inIdx !== -1) team.bench.splice(inIdx, 1);
+              team.subsUsed += 1;
+            }
+          }
+        }
+      }
+
+      const durSec = getLiveEventDurationMs(ev, 1) / 1000;
+      this.slices.push({
+        index: i,
+        startSec: cursorSec,
+        endSec: cursorSec + durSec,
+        durationSec: durSec,
+        homeTeam: {
+          ...rollingHome,
+          onPitch: [...rollingHome.onPitch],
+          bench: [...rollingHome.bench],
+        },
+        awayTeam: {
+          ...rollingAway,
+          onPitch: [...rollingAway.onPitch],
+          bench: [...rollingAway.bench],
+        },
+      });
+      cursorSec += durSec;
+    }
+  }
+
+  get matchKey(): string {
+    return this.key;
+  }
+
+  private findSliceAtSec(sec: number): { slice: TimelineSlice | null; progress: number } {
+    if (this.slices.length === 0) return { slice: null, progress: 0 };
+    if (sec <= 0) return { slice: this.slices[0], progress: 0 };
+    const last = this.slices[this.slices.length - 1];
+    if (sec >= last.endSec) return { slice: last, progress: 1 };
+
+    let lo = 0;
+    let hi = this.slices.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const s = this.slices[mid];
+      if (sec < s.startSec) hi = mid - 1;
+      else if (sec >= s.endSec) lo = mid + 1;
+      else {
+        return {
+          slice: s,
+          progress: clamp((sec - s.startSec) / Math.max(0.01, s.durationSec), 0, 1),
+        };
+      }
+    }
+    return { slice: last, progress: 1 };
+  }
+
+  private stepOneTick(): void {
+    const tSec = (this.currentTick + 1) * FIXED_PITCH_DT;
+    const { slice, progress } = this.findSliceAtSec(tSec);
+    if (!slice) return;
+    const ev = this.events[slice.index];
+    stepPitchSimulation(this.simState, {
+      homeFormation: slice.homeTeam.formation,
+      awayFormation: slice.awayTeam.formation,
+      homePosture: slice.homeTeam.posture,
+      awayPosture: slice.awayTeam.posture,
+      homeModel: slice.homeTeam.model,
+      awayModel: slice.awayTeam.model,
+      homePlayers: slice.homeTeam.onPitch,
+      awayPlayers: slice.awayTeam.onPitch,
+      activeEvent: ev,
+      eventProgress: progress,
+      visibleEvents: this.events.slice(0, slice.index + 1),
+      isReplay: this.isReplay,
+      cameraMode: this.cameraMode,
+      dt: FIXED_PITCH_DT,
+    });
+    this.currentTick += 1;
+  }
+
+  private resetSim(): void {
+    const homeInit = buildInitialResolvedTeam(this.initialHome);
+    const awayInit = buildInitialResolvedTeam(this.initialAway);
+    this.simState = createInitialPitchState(
+      homeInit.formation,
+      awayInit.formation,
+      homeInit.onPitch,
+      awayInit.onPitch
+    );
+    this.currentTick = 0;
+  }
+
+  evaluateAt(activeIndex: number, eventProgress: number): PitchSimulationState {
+    if (this.slices.length === 0) return this.simState;
+    const safeIdx = clamp(activeIndex, 0, this.slices.length - 1);
+    const sl = this.slices[safeIdx];
+    const targetSec = sl.startSec + clamp(eventProgress, 0, 1) * sl.durationSec;
+    const tickFloat = Math.max(0, targetSec / FIXED_PITCH_DT);
+    const tick0 = Math.floor(tickFloat);
+    const alpha = tickFloat - tick0;
+
+    if (
+      this.cachedPrevTick === tick0 &&
+      this.cachedPrevState &&
+      this.cachedNextTick === tick0 + 1 &&
+      this.cachedNextState
+    ) {
+      return interpolatePitchStates(this.cachedPrevState, this.cachedNextState, alpha);
+    }
+
+    if (tick0 < this.currentTick) {
+      this.resetSim();
+    }
+
+    while (this.currentTick < tick0) {
+      this.stepOneTick();
+    }
+    const state0 = clonePitchSimulationState(this.simState);
+    this.stepOneTick();
+    const state1 = clonePitchSimulationState(this.simState);
+
+    this.cachedPrevTick = tick0;
+    this.cachedPrevState = state0;
+    this.cachedNextTick = tick0 + 1;
+    this.cachedNextState = state1;
+
+    return interpolatePitchStates(state0, state1, alpha);
+  }
+}
+
+export function evaluatePitchAtTimeline(
+  ctx: TimelinePitchContext,
+  activeIndex: number,
+  eventProgress: number
+): PitchSimulationState {
+  const evaluator = new DeterministicPitchEvaluator(ctx);
+  return evaluator.evaluateAt(activeIndex, eventProgress);
+}
+
+// ============================================================================
+// Broadcast Cues & Concise Portuguese HUD Phase Labels
+// ============================================================================
+
 function buildEffectCue(
   play: ChoreographedPlay,
   phase: PlayPhase,
   localT: number
 ): PitchEffectCue | null {
   const ev = play.event;
+  const raw = play.rawSubType;
+
   if (play.subType === 'offside') {
-    return { kind: 'offside', x: ev.destino.x, y: ev.destino.y, label: 'IMPEDIMENTO', side: ev.lado, progress: localT };
+    return {
+      kind: 'offside',
+      x: ev.destino.x,
+      y: ev.destino.y,
+      label: 'IMPEDIMENTO',
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (play.subType === 'throw_in' && phase === 'prepare') {
-    return { kind: 'throw_in', x: ev.origem.x, y: ev.origem.y < 50 ? 2 : 98, label: 'LATERAL', side: ev.lado, progress: localT };
+    return {
+      kind: 'throw_in',
+      x: ev.origem.x,
+      y: ev.origem.y < 50 ? 2 : 98,
+      label: 'LATERAL',
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (ev.tipo === 'yellow_card') {
-    return { kind: 'yellow', x: ev.origem.x, y: ev.origem.y, label: ev.playerName, side: ev.lado, progress: localT };
+    return {
+      kind: 'yellow',
+      x: ev.origem.x,
+      y: ev.origem.y,
+      label: ev.playerName,
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (ev.tipo === 'red_card') {
-    return { kind: 'red', x: ev.origem.x, y: ev.origem.y, label: ev.playerName, side: ev.lado, progress: localT };
+    return {
+      kind: 'red',
+      x: ev.origem.x,
+      y: ev.origem.y,
+      label: ev.playerName,
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (ev.tipo === 'foul' && (phase === 'prepare' || phase === 'execute')) {
-    return { kind: 'foul', x: ev.origem.x, y: ev.origem.y, label: 'FALTA', side: ev.lado, progress: localT };
+    return {
+      kind: 'foul',
+      x: ev.origem.x,
+      y: ev.origem.y,
+      label: 'FALTA',
+      side: ev.lado,
+      progress: localT,
+    };
+  }
+  if (ev.tipo === 'tackle' && phase === 'execute') {
+    return {
+      kind: 'tackle',
+      x: ev.origem.x,
+      y: ev.origem.y,
+      label: raw === 'high_press_win' ? 'PRESSÃO ALTA' : 'DESARME',
+      side: ev.lado,
+      progress: localT,
+    };
+  }
+  if (ev.tipo === 'interception' && phase === 'execute') {
+    return {
+      kind: 'interception',
+      x: ev.origem.x,
+      y: ev.origem.y,
+      label: 'INTERCEPTAÇÃO',
+      side: ev.lado,
+      progress: localT,
+    };
+  }
+  if (ev.tipo === 'block' && phase === 'recover') {
+    return {
+      kind: 'block',
+      x: ev.destino.x,
+      y: ev.destino.y,
+      label: 'BLOQUEIO',
+      side: ev.lado === 'home' ? 'away' : 'home',
+      progress: localT,
+    };
   }
   if (ev.tipo === 'shot_post' && phase === 'recover') {
-    return { kind: 'post', x: ev.destino.x, y: ev.destino.y, label: 'NA TRAVE!', side: ev.lado, progress: localT };
+    return {
+      kind: 'post',
+      x: ev.destino.x,
+      y: ev.destino.y,
+      label: 'NA TRAVE!',
+      side: ev.lado,
+      progress: localT,
+    };
   }
-  if (ev.tipo === 'shot_saved' && phase === 'recover') {
-    return { kind: 'save', x: ev.destino.x, y: ev.destino.y, label: ev.secondaryPlayerName ? `DEFESA · ${shortPlayerName(ev.secondaryPlayerName)}` : 'DEFESA!', side: ev.lado === 'home' ? 'away' : 'home', progress: localT };
+  if ((ev.tipo === 'shot_saved' || raw === 'penalty_saved') && phase === 'recover') {
+    return {
+      kind: 'save',
+      x: ev.destino.x,
+      y: ev.destino.y,
+      label: ev.secondaryPlayerName
+        ? `DEFESA · ${shortPlayerName(ev.secondaryPlayerName)}`
+        : 'DEFESA!',
+      side: ev.lado === 'home' ? 'away' : 'home',
+      progress: localT,
+    };
   }
   if ((ev.tipo === 'goal' || ev.tipo === 'penalty_goal') && phase === 'recover') {
-    return { kind: 'goal', x: ev.destino.x, y: ev.destino.y, label: ev.playerName ? `GOL · ${ev.playerName.toUpperCase()}` : 'GOOOOL!', side: ev.lado, progress: localT };
+    return {
+      kind: 'goal',
+      x: ev.destino.x,
+      y: ev.destino.y,
+      label: ev.playerName ? `GOL · ${ev.playerName.toUpperCase()}` : 'GOOOOL!',
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (ev.tipo === 'corner' && phase === 'prepare') {
-    return { kind: 'corner', x: play.cornerSpot?.x ?? ev.origem.x, y: play.cornerSpot?.y ?? ev.origem.y, label: 'ESCANTEIO', side: ev.lado, progress: localT };
+    return {
+      kind: 'corner',
+      x: play.cornerSpot?.x ?? ev.origem.x,
+      y: play.cornerSpot?.y ?? ev.origem.y,
+      label: 'ESCANTEIO',
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (ev.tipo === 'penalty_awarded') {
-    return { kind: 'penalty', x: ev.origem.x, y: ev.origem.y, label: 'PÊNALTI', side: ev.lado, progress: localT };
+    return {
+      kind: 'penalty',
+      x: ev.origem.x,
+      y: ev.origem.y,
+      label: 'PÊNALTI',
+      side: ev.lado,
+      progress: localT,
+    };
   }
   if (ev.tipo === 'substitution') {
-    return { kind: 'substitution', x: 50, y: 95, label: ev.playerName ? `ENTRA ${shortPlayerName(ev.playerName)}` : 'SUBSTITUIÇÃO', side: ev.lado, progress: localT };
+    return {
+      kind: 'substitution',
+      x: 50,
+      y: 95,
+      label: ev.playerName ? `ENTRA ${shortPlayerName(ev.playerName)}` : 'SUBSTITUIÇÃO',
+      side: ev.lado,
+      progress: localT,
+    };
+  }
+  if (ev.tipo === 'tactic_change' || ev.tipo === 'swap_positions') {
+    return {
+      kind: 'tactic',
+      x: 50,
+      y: 95,
+      label: ev.tipo === 'swap_positions' ? 'TROCA TÁTICA' : 'AJUSTE TÁTICO',
+      side: ev.lado,
+      progress: localT,
+    };
   }
   return null;
 }
 
-/** Concise Portuguese broadcast phase label for the TV HUD */
 export function getBroadcastPhaseLabel(
   play: ChoreographedPlay | null,
   homePhase: TeamTacticalPhase,
@@ -2973,6 +3643,17 @@ export function getBroadcastPhaseLabel(
   possession: 'home' | 'away'
 ): string {
   if (!play) return 'BOLA ROLANDO';
+  const raw = play.rawSubType;
+  if (raw === 'tactic_change') return 'AJUSTE TÁTICO';
+  if (raw === 'swap_positions') return 'INVERSÃO TÁTICA';
+  if (raw === 'gk_short_distribution' || raw === 'gk_long_distribution') return 'REPOSIÇÃO';
+  if (raw === 'gk_counter_launch') return 'CONTRA-ATAQUE';
+  if (raw === 'gk_sweep_rush' || raw === 'gk_cross_claim') return 'SAÍDA DO GOLEIRO';
+  if (raw === 'interception' || raw === 'anticipation') return 'INTERCEPTAÇÃO';
+  if (raw === 'tackle_win' || raw === 'midfield_recovery') return 'DESARME';
+  if (raw === 'shot_blocked') return 'BLOQUEIO';
+  if (raw === 'cross_cleared' || raw === 'low_block_clearance') return 'CORTE NA ÁREA';
+
   switch (play.subType) {
     case 'kickoff':
       return 'SAÍDA DE BOLA';
@@ -3000,6 +3681,10 @@ export function getBroadcastPhaseLabel(
       return 'EXPULSÃO';
     case 'substitution':
       return 'SUBSTITUIÇÃO';
+    case 'tactic_change':
+      return 'AJUSTE TÁTICO';
+    case 'swap_positions':
+      return 'INVERSÃO TÁTICA';
     case 'injury':
       return 'ATENDIMENTO';
     case 'shot_goal_box':
@@ -3011,6 +3696,8 @@ export function getBroadcastPhaseLabel(
     case 'shot_saved_catch':
     case 'shot_saved_rebound':
       return 'GRANDE DEFESA';
+    case 'shot_blocked':
+      return 'BLOQUEIO';
     case 'lofted_cross':
     case 'low_cross':
       return 'CRUZAMENTO';
@@ -3029,8 +3716,13 @@ export function getBroadcastPhaseLabel(
   }
 }
 
+export function getFormationJerseyNumbers(formation: FormationName): number[] {
+  const form = FORMATIONS[formation] ?? FORMATIONS['4-3-3'];
+  return assignUniqueJerseyNumbers(form.slots.map((s) => s.position));
+}
+
 // ============================================================================
-// Pure Football Manager Bot Tactical Director (Visual Live Adaptations)
+// Legacy Deprecated Stub (Kept only for backward test compatibility)
 // ============================================================================
 
 export interface LiveBotTacticsInput {
@@ -3057,132 +3749,17 @@ export interface LiveBotTacticsDecision {
 }
 
 /**
- * Pure deterministic FM-style AI coach tactical advisor for live visual formations & strategy.
- * Adapts bot shape & posture in real time to scoreline, red cards, squad composition after subs,
- * and opponent territorial pressure — WITHOUT modifying core matchEngine probabilities/results.
+ * @deprecated All bot tactical adaptations now execute authoritatively inside `matchEngine.ts`
+ * via `decideBotInMatchAdjustment` + `MatchCommand` + `tactic_change` events.
+ * Retained solely for backwards compatibility with legacy callers.
  */
-export function computeLiveBotVisualTactics(input: LiveBotTacticsInput): LiveBotTacticsDecision {
-  const {
-    baseFormation,
-    basePosture,
-    baseModel,
-    minute,
-    goalsFor,
-    goalsAgainst,
-    redCardsFor,
-    redCardsAgainst,
-    activePlayers,
-    possessionPct,
-    shotsFor,
-    shotsAgainst,
-    clubSeed,
-  } = input;
-
-  let formation: FormationName = baseFormation;
-  let posture: LivePosture = basePosture;
-  let model: GameModel = baseModel;
-  let tacticalNote: string | null = null;
-
-  const diff = goalsFor - goalsAgainst;
-  const seedMod = hashSeed(clubSeed) % 2;
-
-  // Count natural player roles on pitch (excluding GK) to detect post-substitution tactical shifts
-  const outfield = activePlayers.slice(1);
-  const attackerCount = outfield.filter(
-    (p) => p.posicao === 'ATA' || p.posicao === 'PE' || p.posicao === 'PD'
-  ).length;
-  const defenderAndVolCount = outfield.filter(
-    (p) => p.posicao === 'ZAG' || p.posicao === 'LD' || p.posicao === 'LE' || p.posicao === 'VOL'
-  ).length;
-
-  // Priority 1: Bot suffered a Red Card -> immediate compact tactical reorganization
-  if (redCardsFor > 0) {
-    if (diff > 0) {
-      formation = '5-3-2';
-      posture = 'Defender';
-      model = 'Contra-ataque';
-      tacticalNote = 'Reorganizou em 5-3-2 defensivo após expulsão';
-    } else if (diff < 0 && minute >= 65) {
-      formation = '4-4-2';
-      posture = 'Equilibrado';
-      model = 'Contra-ataque';
-      tacticalNote = 'Ajustou para 4-4-2 compacto com um a menos';
-    } else {
-      formation = '4-1-4-1';
-      posture = 'Defender';
-      model = 'Contra-ataque';
-      tacticalNote = 'Fechou linhas em 4-1-4-1 após expulsão';
-    }
-    return { formation, posture, model, tacticalNote };
-  }
-
-  // Priority 2: Bot is trailing -> increase pressure & switch to aggressive attacking shape
-  if (diff <= -2 && minute >= 35) {
-    formation = seedMod === 0 ? '3-4-3' : '4-3-3';
-    posture = 'Atacar';
-    model = seedMod === 0 ? 'Jogada pelas pontas' : 'Posse de bola';
-    tacticalNote = `Subiu linhas em ${formation} buscando reação`;
-    return { formation, posture, model, tacticalNote };
-  }
-  if (diff === -1 && minute >= 55) {
-    formation = seedMod === 0 ? '3-4-3' : '3-5-2';
-    posture = 'Atacar';
-    model = minute >= 72 ? 'Bola longa' : 'Jogada pelas pontas';
-    tacticalNote = `Pressão alta em ${formation} atrás do empate`;
-    return { formation, posture, model, tacticalNote };
-  }
-
-  // Priority 3: Bot is winning late -> drop block, protect spaces, exploit counter-attacks
-  if (diff >= 1 && minute >= 68) {
-    formation = diff === 1 ? '5-3-2' : '4-1-4-1';
-    posture = 'Defender';
-    model = 'Contra-ataque';
-    tacticalNote = `Recuou para ${formation} protegendo a vantagem`;
-    return { formation, posture, model, tacticalNote };
-  }
-
-  // Priority 4: Opponent has a red card -> capitalize on numerical superiority
-  if (redCardsAgainst > 0 && diff <= 0 && minute >= 25) {
-    formation = '4-3-3';
-    posture = 'Atacar';
-    model = 'Posse de bola';
-    tacticalNote = 'Aproveita superioridade numérica em 4-3-3';
-    return { formation, posture, model, tacticalNote };
-  }
-
-  // Priority 5: Post-substitution squad composition shift
-  if (attackerCount >= 4 && minute >= 45) {
-    formation = '3-4-3';
-    posture = 'Atacar';
-    model = 'Jogada pelas pontas';
-    tacticalNote = 'Formação ofensiva 3-4-3 após substituições';
-    return { formation, posture, model, tacticalNote };
-  }
-  if (defenderAndVolCount >= 6 && minute >= 50) {
-    formation = '5-3-2';
-    posture = 'Defender';
-    model = 'Contra-ataque';
-    tacticalNote = 'Reforçou a proteção defensiva em 5-3-2';
-    return { formation, posture, model, tacticalNote };
-  }
-
-  // Priority 6: React to sustained opponent territorial pressure
-  if (minute >= 30 && diff === 0 && (possessionPct <= 40 || shotsAgainst >= shotsFor + 4)) {
-    formation = baseFormation === '4-3-3' ? '4-1-4-1' : baseFormation === '3-4-3' ? '4-2-3-1' : baseFormation;
-    posture = 'Defender';
-    model = 'Contra-ataque';
-    tacticalNote =
-      formation !== baseFormation
-        ? `Mudou para ${formation} para conter pressão`
-        : 'Baixou o bloco buscando contra-ataques';
-    return { formation, posture, model, tacticalNote };
-  }
-
-  return { formation, posture, model, tacticalNote };
-}
-
-/** Deterministic shirt numbers matching the 2D pitch circular discs 1-for-1 */
-export function getFormationJerseyNumbers(formation: FormationName): number[] {
-  const form = FORMATIONS[formation] ?? FORMATIONS['4-3-3'];
-  return assignUniqueJerseyNumbers(form.slots.map((s) => s.position));
+export function computeLiveBotVisualTactics(
+  input: LiveBotTacticsInput
+): LiveBotTacticsDecision {
+  return {
+    formation: input.baseFormation,
+    posture: input.basePosture,
+    model: input.baseModel,
+    tacticalNote: null,
+  };
 }

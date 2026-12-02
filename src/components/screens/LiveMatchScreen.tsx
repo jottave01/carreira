@@ -27,7 +27,15 @@ import {
   getSafeGameModelInfo,
 } from '../../engine/formations';
 import { computeLiveMatchStats } from '../../engine/liveStats';
-import { computeLiveBotVisualTactics } from '../../engine/matchPitchEngine';
+import {
+  compareMatchCommands,
+  computeCurrentCommandInstant,
+  toMatchTotalSeconds,
+} from '../../engine/matchEvents';
+import {
+  InitialTeamLineupSpec,
+  resolveTeamsStateFromEvents,
+} from '../../engine/matchPitchEngine';
 import { PixiMatchPitch } from '../pitch/PixiMatchPitch';
 import { LiveTacticalSubBoard } from '../pitch/LiveTacticalSubBoard';
 import { ClubCrest } from '../ui/ClubCrest';
@@ -47,76 +55,6 @@ const POSTURE_ICONS: Record<LivePosture, React.FC<{ className?: string }>> = {
   Defender: Shield,
   Pressão: Zap,
 };
-
-function computeLiveTeamState(
-  clubTitularesIds: string[],
-  clubBancoIds: string[],
-  squad: Player[],
-  initialFormation: FormationName,
-  initialModel: GameModel,
-  initialPosture: LivePosture,
-  commands: Array<{
-    minuto: number;
-    lado: 'home' | 'away';
-    tipo: 'tactic' | 'substitution' | 'swap_positions';
-    novoModelo?: GameModel;
-    novaFormacao?: FormationName;
-    novaPostura?: LivePosture;
-    playerOutId?: string;
-    playerInId?: string;
-    swapSlotA?: number;
-    swapSlotB?: number;
-  }>,
-  side: 'home' | 'away',
-  currentMinute: number
-) {
-  const byId = new Map(squad.map((p) => [p.id, p]));
-  const onPitch: Player[] = clubTitularesIds
-    .map((id) => byId.get(id))
-    .filter((p): p is Player => !!p);
-  const onPitchIds = new Set(onPitch.map((p) => p.id));
-  const bench: Player[] = [
-    ...clubBancoIds.map((id) => byId.get(id)).filter((p): p is Player => !!p && !onPitchIds.has(p.id)),
-    ...squad.filter((p) => !onPitchIds.has(p.id) && !clubBancoIds.includes(p.id)),
-  ].filter((p) => p.lesaoRodadas === 0 && p.suspensoRodadas === 0);
-
-  let formation: FormationName = initialFormation;
-  let model: GameModel = initialModel;
-  let posture: LivePosture = initialPosture;
-  let subsUsed = 0;
-
-  for (const cmd of commands) {
-    if (cmd.lado !== side) continue;
-    // Apply immediately once registered for the user's feedback or once clock reaches minute
-    if (cmd.minuto > currentMinute + 2) continue;
-    if (cmd.tipo === 'tactic') {
-      if (cmd.novoModelo) model = cmd.novoModelo;
-      if (cmd.novaFormacao) formation = cmd.novaFormacao;
-      if (cmd.novaPostura) posture = cmd.novaPostura;
-    } else if (cmd.tipo === 'swap_positions' && cmd.swapSlotA !== undefined && cmd.swapSlotB !== undefined) {
-      if (
-        cmd.swapSlotA >= 0 &&
-        cmd.swapSlotB >= 0 &&
-        cmd.swapSlotA < onPitch.length &&
-        cmd.swapSlotB < onPitch.length
-      ) {
-        const tmp = onPitch[cmd.swapSlotA];
-        onPitch[cmd.swapSlotA] = onPitch[cmd.swapSlotB];
-        onPitch[cmd.swapSlotB] = tmp;
-      }
-    } else if (cmd.tipo === 'substitution' && cmd.playerOutId && cmd.playerInId && subsUsed < 5) {
-      const outIdx = onPitch.findIndex((p) => p.id === cmd.playerOutId);
-      const inIdx = bench.findIndex((p) => p.id === cmd.playerInId);
-      if (outIdx !== -1 && inIdx !== -1) {
-        onPitch[outIdx] = bench[inIdx];
-        bench.splice(inIdx, 1);
-        subsUsed += 1;
-      }
-    }
-  }
-
-  return { onPitch, bench, formation, model, posture, subsUsed };
-}
 
 export const LiveMatchScreen: React.FC = () => {
   const {
@@ -243,9 +181,30 @@ export const LiveMatchScreen: React.FC = () => {
   const currentMinuteFloat = useMemo(() => {
     if (!latestEvent) return 1;
     if (isFinished) return maxMinute + 0.95;
-    const baseTime = latestEvent.minuto + (latestEvent.segundo ?? 0) / 60;
-    return baseTime + playbackCursor.progress * 0.22;
-  }, [latestEvent, playbackCursor.progress, isFinished, maxMinute]);
+    const curMin = Math.max(1, latestEvent.minuto);
+    const curSec = Math.max(0, Math.min(59, latestEvent.segundo ?? 0));
+    const baseTime = curMin + curSec / 60;
+    const maxSameMin = curMin + 59 / 60;
+    const capTime =
+      nextEvent && nextEvent.minuto === curMin
+        ? Math.min(maxSameMin, nextEvent.minuto + (nextEvent.segundo ?? 0) / 60)
+        : maxSameMin;
+    return Math.min(
+      maxSameMin,
+      baseTime + playbackCursor.progress * Math.max(0, Math.min(0.15, capTime - baseTime))
+    );
+  }, [latestEvent, nextEvent, playbackCursor.progress, isFinished, maxMinute]);
+
+  const currentInstant = useMemo(
+    () =>
+      computeCurrentCommandInstant(
+        latestEvent,
+        nextEvent,
+        playbackCursor.progress,
+        isHalftimeBreak
+      ),
+    [latestEvent, nextEvent, playbackCursor.progress, isHalftimeBreak]
+  );
 
   // Ensure goal overlay NEVER lingers once match ends OR after ~2.6 match minutes
   useEffect(() => {
@@ -346,124 +305,97 @@ export const LiveMatchScreen: React.FC = () => {
       if (
         !merged.some(
           (m) =>
-            m.minuto === c.minuto &&
-            m.lado === c.lado &&
-            m.tipo === c.tipo &&
-            m.novoModelo === c.novoModelo &&
-            m.novaPostura === c.novaPostura &&
-            m.playerInId === c.playerInId &&
-            m.swapSlotA === c.swapSlotA
+            (c.id && m.id === c.id) ||
+            (m.minuto === c.minuto &&
+              (m.segundo ?? 0) === (c.segundo ?? 0) &&
+              m.lado === c.lado &&
+              m.tipo === c.tipo &&
+              m.novoModelo === c.novoModelo &&
+              m.novaPostura === c.novaPostura &&
+              m.novaFormacao === c.novaFormacao &&
+              m.playerOutId === c.playerOutId &&
+              m.playerInId === c.playerInId &&
+              m.swapSlotA === c.swapSlotA &&
+              m.swapSlotB === c.swapSlotB)
         )
       ) {
         merged.push(c);
       }
     }
-    return merged.sort((a, b) => a.minuto - b.minuto);
+    return merged.sort(compareMatchCommands);
   }, [result?.commands, state.liveCommands, activeFixture]);
 
-  const liveHome = useMemo(() => {
+  const initialHomeTeam = useMemo<InitialTeamLineupSpec | null>(() => {
     if (!homeClub) return null;
-    return computeLiveTeamState(
-      homeClub.tatica.titulares,
-      homeClub.tatica.banco,
-      homeSquad,
-      homeClub.tatica.formacao,
-      homeClub.tatica.modeloJogo,
-      homeClub.tatica.postura ?? 'Equilibrado',
-      allCommands,
-      'home',
-      displayMin
-    );
-  }, [homeClub, homeSquad, allCommands, displayMin]);
+    return {
+      titularesIds: homeClub.tatica.titulares,
+      bancoIds: homeClub.tatica.banco,
+      squad: homeSquad,
+      formation: homeClub.tatica.formacao,
+      model: homeClub.tatica.modeloJogo,
+      posture: homeClub.tatica.postura ?? 'Equilibrado',
+    };
+  }, [homeClub, homeSquad]);
 
-  const liveAway = useMemo(() => {
+  const initialAwayTeam = useMemo<InitialTeamLineupSpec | null>(() => {
     if (!awayClub) return null;
-    return computeLiveTeamState(
-      awayClub.tatica.titulares,
-      awayClub.tatica.banco,
-      awaySquad,
-      awayClub.tatica.formacao,
-      awayClub.tatica.modeloJogo,
-      awayClub.tatica.postura ?? 'Equilibrado',
-      allCommands,
-      'away',
-      displayMin
-    );
-  }, [awayClub, awaySquad, allCommands, displayMin]);
+    return {
+      titularesIds: awayClub.tatica.titulares,
+      bancoIds: awayClub.tatica.banco,
+      squad: awaySquad,
+      formation: awayClub.tatica.formacao,
+      model: awayClub.tatica.modeloJogo,
+      posture: awayClub.tatica.postura ?? 'Equilibrado',
+    };
+  }, [awayClub, awaySquad]);
 
+  const effectiveVisibleEvents = useMemo(() => {
+    if (!isHalftimeBreak || !result) return visibleEvents;
+    const halftimeAdmin = result.events.filter(
+      (ev) =>
+        ev.minuto === 45 &&
+        (ev.segundo ?? 0) === 59 &&
+        (ev.tipo === 'tactic_change' ||
+          ev.tipo === 'substitution' ||
+          ev.tipo === 'swap_positions') &&
+        !visibleEvents.some((v) => v.id === ev.id)
+    );
+    return halftimeAdmin.length > 0 ? [...visibleEvents, ...halftimeAdmin] : visibleEvents;
+  }, [visibleEvents, isHalftimeBreak, result]);
+
+  const resolvedTeams = useMemo(() => {
+    if (!initialHomeTeam || !initialAwayTeam) return null;
+    return resolveTeamsStateFromEvents(effectiveVisibleEvents, initialHomeTeam, initialAwayTeam);
+  }, [effectiveVisibleEvents, initialHomeTeam, initialAwayTeam]);
+
+  const liveHome = resolvedTeams?.home ?? null;
+  const liveAway = resolvedTeams?.away ?? null;
   const liveUserTeam = userSide === 'home' ? liveHome : userSide === 'away' ? liveAway : null;
+  const pendingUserCommands = useMemo(() => {
+    if (!userSide || !latestEvent) return 0;
+    const curTotalSec = toMatchTotalSeconds(latestEvent.minuto, latestEvent.segundo ?? 0);
+    return allCommands.filter(
+      (c) =>
+        c.lado === userSide &&
+        c.source === 'human' &&
+        toMatchTotalSeconds(c.minuto, c.segundo ?? 0) > curTotalSec
+    ).length;
+  }, [allCommands, userSide, latestEvent]);
   const userTacticalFit = useMemo(() => {
     if (!liveUserTeam) return { score: 85, label: 'Ótimo encaixe' };
     return computeTacticalFit(liveUserTeam.onPitch, liveUserTeam.formation, liveUserTeam.model);
   }, [liveUserTeam]);
 
-  // Track live per-player goals & cards from occurred events (for FM bottom strip & bot intelligence)
-  const liveDisciplinary = useMemo(() => {
-    const goalsByPlayer = new Map<string, number>();
-    const yellowIds = new Set<string>();
-    const redIds = new Set<string>();
-    let homeReds = 0;
-    let awayReds = 0;
-    for (const ev of visibleEvents) {
-      if ((ev.tipo === 'goal' || ev.tipo === 'penalty_goal') && ev.playerId) {
-        goalsByPlayer.set(ev.playerId, (goalsByPlayer.get(ev.playerId) ?? 0) + 1);
-      } else if (ev.tipo === 'yellow_card' && ev.playerId) {
-        yellowIds.add(ev.playerId);
-      } else if (ev.tipo === 'red_card') {
-        if (ev.playerId) redIds.add(ev.playerId);
-        if (ev.lado === 'home') homeReds++;
-        else if (ev.lado === 'away') awayReds++;
-      }
-    }
-    return { goalsByPlayer, yellowIds, redIds, homeReds, awayReds };
-  }, [visibleEvents]);
-
-  // Live FM Bot Tactical Intelligence (strictly for bot-controlled sides; never overrides human tactics or match math)
+  // Single Source of Truth: scoreboard, HUD, pitch and AI tactics come strictly from resolvedTeams!
   const effectiveHome = useMemo(() => {
-    if (!liveHome || !homeClub) return null;
-    if (userSide === 'home') {
-      return { ...liveHome, tacticalNote: null as string | null };
-    }
-    const ai = computeLiveBotVisualTactics({
-      baseFormation: liveHome.formation,
-      basePosture: liveHome.posture,
-      baseModel: liveHome.model,
-      minute: displayMin,
-      goalsFor: liveScore.home,
-      goalsAgainst: liveScore.away,
-      redCardsFor: liveDisciplinary.homeReds,
-      redCardsAgainst: liveDisciplinary.awayReds,
-      activePlayers: liveHome.onPitch,
-      possessionPct: liveStats?.homePosse ?? 50,
-      shotsFor: liveStats?.homeFinalizacoes ?? 0,
-      shotsAgainst: liveStats?.awayFinalizacoes ?? 0,
-      clubSeed: `${homeClub.id}_${activeFixture?.id ?? ''}`,
-    });
-    return { ...liveHome, ...ai };
-  }, [liveHome, homeClub, userSide, displayMin, liveScore, liveDisciplinary, liveStats, activeFixture?.id]);
+    if (!liveHome) return null;
+    return { ...liveHome, tacticalNote: null as string | null };
+  }, [liveHome]);
 
   const effectiveAway = useMemo(() => {
-    if (!liveAway || !awayClub) return null;
-    if (userSide === 'away') {
-      return { ...liveAway, tacticalNote: null as string | null };
-    }
-    const ai = computeLiveBotVisualTactics({
-      baseFormation: liveAway.formation,
-      basePosture: liveAway.posture,
-      baseModel: liveAway.model,
-      minute: displayMin,
-      goalsFor: liveScore.away,
-      goalsAgainst: liveScore.home,
-      redCardsFor: liveDisciplinary.awayReds,
-      redCardsAgainst: liveDisciplinary.homeReds,
-      activePlayers: liveAway.onPitch,
-      possessionPct: liveStats?.awayPosse ?? 50,
-      shotsFor: liveStats?.awayFinalizacoes ?? 0,
-      shotsAgainst: liveStats?.homeFinalizacoes ?? 0,
-      clubSeed: `${awayClub.id}_${activeFixture?.id ?? ''}`,
-    });
-    return { ...liveAway, ...ai };
-  }, [liveAway, awayClub, userSide, displayMin, liveScore, liveDisciplinary, liveStats, activeFixture?.id]);
+    if (!liveAway) return null;
+    return { ...liveAway, tacticalNote: null as string | null };
+  }, [liveAway]);
 
   // Empty state if no live match running yet
   if (!activeFixture || !homeClub || !awayClub || !result || !effectiveHome || !effectiveAway) {
@@ -660,6 +592,9 @@ export const LiveMatchScreen: React.FC = () => {
         {/* 1. Full-Width Top-Down 2D Pitch Stage */}
         <div className="relative w-full max-w-[920px] mx-auto overflow-hidden rounded-xl">
           <PixiMatchPitch
+            fixtureId={activeFixture.id}
+            matchSeed={result.seed}
+            engineVersion={result.engineVersion}
             homeClub={homeClub}
             awayClub={awayClub}
             homePlayers={effectiveHome.onPitch}
@@ -670,6 +605,10 @@ export const LiveMatchScreen: React.FC = () => {
             awayPosture={effectiveAway.posture}
             homeModel={effectiveHome.model}
             awayModel={effectiveAway.model}
+            events={result.events}
+            activeIndex={clampedIndex}
+            initialHomeTeam={initialHomeTeam ?? undefined}
+            initialAwayTeam={initialAwayTeam ?? undefined}
             activeEvent={latestEvent}
             nextEvent={nextEvent}
             eventProgress={playbackCursor.progress}
@@ -917,7 +856,11 @@ export const LiveMatchScreen: React.FC = () => {
                     <span>Comandos ao Vivo</span>
                   </h2>
                   <span className="text-xs text-[var(--ink-muted)] font-tabular font-semibold">
-                    Minuto {displayMin}'
+                    {isHalftimeBreak
+                      ? "Intervalo 45'"
+                      : pendingUserCommands > 0
+                        ? `Min ${displayMin}'${String(currentInstant.segundo).padStart(2, '0')} · ${pendingUserCommands} na fila`
+                        : `Min ${displayMin}'${String(currentInstant.segundo).padStart(2, '0')}`}
                   </span>
                 </div>
 
@@ -931,7 +874,8 @@ export const LiveMatchScreen: React.FC = () => {
                         type="button"
                         onClick={() =>
                           submitLiveMatchCommand(activeFixture.id, {
-                            minuto: isHalftimeBreak ? 46 : Math.max(2, displayMin + 1),
+                            minuto: currentInstant.minuto,
+                            segundo: currentInstant.segundo,
                             lado: userSide,
                             tipo: 'tactic',
                             novaPostura: posture,
@@ -972,7 +916,8 @@ export const LiveMatchScreen: React.FC = () => {
                   value={liveUserTeam.model}
                   onChange={(e) =>
                     submitLiveMatchCommand(activeFixture.id, {
-                      minuto: isHalftimeBreak ? 46 : Math.max(2, displayMin + 1),
+                      minuto: currentInstant.minuto,
+                      segundo: currentInstant.segundo,
                       lado: userSide,
                       tipo: 'tactic',
                       novoModelo: e.target.value as GameModel,
@@ -1007,7 +952,8 @@ export const LiveMatchScreen: React.FC = () => {
                   minute={displayMin}
                   onChangeFormation={(novaFormacao) =>
                     submitLiveMatchCommand(activeFixture.id, {
-                      minuto: isHalftimeBreak ? 46 : Math.max(2, displayMin + 1),
+                      minuto: currentInstant.minuto,
+                      segundo: currentInstant.segundo,
                       lado: userSide,
                       tipo: 'tactic',
                       novaFormacao,
@@ -1016,7 +962,8 @@ export const LiveMatchScreen: React.FC = () => {
                   }
                   onSubstitute={(playerOutId, playerInId) =>
                     submitLiveMatchCommand(activeFixture.id, {
-                      minuto: isHalftimeBreak ? 46 : Math.max(2, displayMin + 1),
+                      minuto: currentInstant.minuto,
+                      segundo: currentInstant.segundo,
                       lado: userSide,
                       tipo: 'substitution',
                       playerOutId,
@@ -1026,7 +973,8 @@ export const LiveMatchScreen: React.FC = () => {
                   }
                   onSwapPositions={(swapSlotA, swapSlotB) =>
                     submitLiveMatchCommand(activeFixture.id, {
-                      minuto: isHalftimeBreak ? 46 : Math.max(2, displayMin + 1),
+                      minuto: currentInstant.minuto,
+                      segundo: currentInstant.segundo,
                       lado: userSide,
                       tipo: 'swap_positions',
                       swapSlotA,
@@ -1106,28 +1054,39 @@ export const LiveMatchScreen: React.FC = () => {
             </div>
 
             <div className="p-4 max-h-[390px] overflow-y-auto">
-              {/* 1. Live Stats Bars — Strictly derived from occurred events (starts at 0 before first play!) */}
+              {/* 1. Live Stats Bars — Strictly derived from occurred events (Single Source of Truth!) */}
               {analysisTab === 'estatisticas' && liveStats && (
-                <div data-testid="live-match-stats" className="space-y-3.5 text-xs">
+                <div data-testid="live-match-stats" className="space-y-3 text-xs">
                   {(
                     [
-                      ['Posse de Bola (%)', liveStats.homePosse, liveStats.awayPosse, false],
-                      ['Gols Esperados (xG)', liveStats.homeXg, liveStats.awayXg, true],
-                      ['Finalizações', liveStats.homeFinalizacoes, liveStats.awayFinalizacoes, false],
-                      ['No Gol', liveStats.homeNoGol, liveStats.awayNoGol, false],
-                      ['Escanteios', liveStats.homeEscanteios, liveStats.awayEscanteios, false],
-                      ['Faltas', liveStats.homeFaltas, liveStats.awayFaltas, false],
-                      ['Cartões Amarelos', liveStats.homeAmarelos, liveStats.awayAmarelos, false],
+                      ['Posse de Bola (%)', liveStats.homePosse, liveStats.awayPosse, 'int'],
+                      ['Gols Esperados (xG)', liveStats.homeXg, liveStats.awayXg, 'float'],
+                      ['Finalizações', liveStats.homeFinalizacoes, liveStats.awayFinalizacoes, 'int'],
+                      ['No Gol', liveStats.homeNoGol, liveStats.awayNoGol, 'int'],
+                      ['Passes Certos', liveStats.homePassesCertos, liveStats.awayPassesCertos, 'int'],
+                      ['Precisão de Passes (%)', liveStats.homePrecisaoPasses, liveStats.awayPrecisaoPasses, 'pct'],
+                      ['Cruzamentos', liveStats.homeCruzamentos, liveStats.awayCruzamentos, 'int'],
+                      ['Dribles', liveStats.homeDribles, liveStats.awayDribles, 'int'],
+                      ['Desarmes', liveStats.homeDesarmes, liveStats.awayDesarmes, 'int'],
+                      ['Interceptações', liveStats.homeInterceptacoes, liveStats.awayInterceptacoes, 'int'],
+                      ['Defesas do Goleiro', liveStats.homeDefesas, liveStats.awayDefesas, 'int'],
+                      ['Escanteios', liveStats.homeEscanteios, liveStats.awayEscanteios, 'int'],
+                      ['Impedimentos', liveStats.homeImpedimentos, liveStats.awayImpedimentos, 'int'],
+                      ['Faltas', liveStats.homeFaltas, liveStats.awayFaltas, 'int'],
+                      ['Cartões Amarelos', liveStats.homeAmarelos, liveStats.awayAmarelos, 'int'],
+                      ['Cartões Vermelhos', liveStats.homeVermelhos, liveStats.awayVermelhos, 'int'],
                     ] as const
-                  ).map(([label, hVal, aVal, isFloat]) => {
+                  ).map(([label, hVal, aVal, fmt]) => {
                     const hasData = hVal + aVal > 0;
                     const hPct = hasData ? Math.round((hVal / (hVal + aVal)) * 100) : 50;
+                    const formatVal = (v: number) =>
+                      fmt === 'float' ? v.toFixed(2) : fmt === 'pct' ? `${v}%` : String(v);
                     return (
                       <div key={label} className="space-y-1">
                         <div className="flex justify-between font-tabular font-bold">
-                          <span>{isFloat ? hVal.toFixed(2) : hVal}</span>
+                          <span>{formatVal(hVal)}</span>
                           <span className="font-sans text-[var(--ink-muted)] font-medium">{label}</span>
-                          <span>{isFloat ? aVal.toFixed(2) : aVal}</span>
+                          <span>{formatVal(aVal)}</span>
                         </div>
                         <div className="h-2 rounded-full bg-[var(--surface-subtle)] overflow-hidden flex">
                           {hasData ? (

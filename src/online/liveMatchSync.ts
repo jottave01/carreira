@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { simulateDeterministicLiveFixture } from '../engine/authoritative/roundOrchestrator';
+import { aggregateMatchEvents } from '../engine/liveStats';
+import { sortMatchEventsChronologically, toMatchTotalSeconds } from '../engine/matchEvents';
 import { getSupabaseClient } from '../services/supabaseClient';
 import type { CareerState, MatchCommand, MatchEvent, MatchResult } from '../types/domain';
 import { getCachedReplay, gunzipJsonBuffer, setCachedReplay } from './indexedDbCache';
@@ -210,29 +212,50 @@ export async function fetchFixtureReplayLazy(params: {
 }
 
 /**
- * Merges a recalculated tail (`minuto >= fromMinute`) onto a live MatchResult,
- * strictly preserving all events strictly before `fromMinute`.
+ * Merges a recalculated tail (`(minuto, segundo) >= (fromMinute, fromSecond)`) onto a live MatchResult,
+ * strictly preserving all events strictly before that instant.
  */
 export function mergeFixtureTailResult(
   currentResult: MatchResult,
   payload: {
     fromMinute: number;
+    fromSecond?: number;
     homeGoals: number;
     awayGoals: number;
     tailEvents?: MatchEvent[];
   }
 ): MatchResult {
-  const prefix = currentResult.events.filter(
-    (e) => e.minuto < payload.fromMinute
-  );
+  const cutMin = Math.max(1, Math.floor(payload.fromMinute));
+  const cutSec = Math.max(0, Math.min(59, Math.floor(payload.fromSecond ?? 0)));
+  const cutTotalSec = toMatchTotalSeconds(cutMin, cutSec);
+  const prefix = currentResult.events.filter((e) => {
+    const evSec = toMatchTotalSeconds(e.minuto, e.segundo);
+    if (cutSec < 59) return evSec < cutTotalSec;
+    return (
+      evSec <= cutTotalSec &&
+      !(
+        e.minuto === cutMin &&
+        (e.segundo ?? 0) === 59 &&
+        e.tacticalChange?.source === 'human'
+      )
+    );
+  });
   const tail = payload.tailEvents ?? [];
-  const mergedEvents = [...prefix, ...tail].sort(
-    (a, b) => a.minuto - b.minuto || (a.segundo ?? 0) - (b.segundo ?? 0)
-  );
+  const mergedEvents = sortMatchEventsChronologically([...prefix, ...tail]);
+  const aggregated = aggregateMatchEvents(mergedEvents, {
+    homeClubId: currentResult.homeClubId,
+    awayClubId: currentResult.awayClubId,
+    isFinished: true,
+  });
   return {
     ...currentResult,
     homeGoals: payload.homeGoals,
     awayGoals: payload.awayGoals,
+    homeStats: aggregated.homeStats,
+    awayStats: aggregated.awayStats,
+    shots: aggregated.shots,
+    heatmapPoints: aggregated.heatmapPoints,
+    playerMatchStats: aggregated.playerMatchStats,
     events: mergedEvents,
   };
 }
@@ -244,13 +267,22 @@ export async function dispatchOnlineMatchCommand(params: {
   careerId: string;
   fixtureId: string;
   command: MatchCommand;
-}): Promise<{ ok: boolean; error?: string; rev?: number }> {
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  rev?: number;
+  commandId?: string;
+  fromMinute?: number;
+  fromSecond?: number;
+}> {
   const sb = getSupabaseClient();
   if (!sb) {
     return { ok: false, error: 'Cliente Supabase indisponível.' };
   }
 
   const { careerId, fixtureId, command } = params;
+  const reqMinute = Math.max(1, Math.min(120, Math.floor(command.minuto)));
+  const reqSecond = Math.max(0, Math.min(59, Math.floor(command.segundo ?? 0)));
   const payload = {
     playerOutId: command.playerOutId,
     playerInId: command.playerInId,
@@ -261,18 +293,21 @@ export async function dispatchOnlineMatchCommand(params: {
     novaFormacao: command.novaFormacao,
   };
 
-  const { error: rpcErr } = await sb.rpc('rpc_submit_match_command', {
+  const { data: rpcData, error: rpcErr } = await sb.rpc('rpc_submit_match_command', {
     p_career_id: careerId,
     p_fixture_id: fixtureId,
-    p_minute: Math.max(1, Math.round(command.minuto)),
+    p_minute: reqMinute,
     p_side: command.lado,
     p_command_type: command.tipo,
     p_payload: payload,
+    p_second: reqSecond,
   });
 
   if (rpcErr) {
     return { ok: false, error: rpcErr.message };
   }
+
+  const commandId = typeof rpcData?.id === 'string' ? rpcData.id : command.id;
 
   const { data: fnData, error: fnErr } = await sb.functions.invoke(
     'match-command',
@@ -280,7 +315,9 @@ export async function dispatchOnlineMatchCommand(params: {
       body: {
         careerId,
         fixtureId,
-        fromMinute: Math.max(1, Math.round(command.minuto)),
+        commandId,
+        fromMinute: reqMinute,
+        fromSecond: reqSecond,
       },
     }
   );
@@ -292,5 +329,8 @@ export async function dispatchOnlineMatchCommand(params: {
   return {
     ok: true,
     rev: typeof fnData?.rev === 'number' ? fnData.rev : undefined,
+    commandId: typeof fnData?.commandId === 'string' ? fnData.commandId : commandId,
+    fromMinute: typeof fnData?.fromMinute === 'number' ? fnData.fromMinute : reqMinute,
+    fromSecond: typeof fnData?.fromSecond === 'number' ? fnData.fromSecond : reqSecond,
   };
 }

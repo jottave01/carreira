@@ -15,6 +15,8 @@ export {
   computeNextRoundAtMs,
   lockLineupForKickoff,
   simulateAuthoritativeRound,
+  simulateDeterministicLiveFixture,
+  resolveAuthoritativeCommandInstant,
   recalculateMatchTail,
   runAuthoritativeSeasonRollover,
   type CompactRoundFixtureSummary,

@@ -5595,89 +5595,79 @@ test('FM 2D: organização defensiva vs ofensiva (morphing), expulsão com 10 jo
   assert.equal(classifyPlaySubType(throwInEv, null, 'Equilibrado'), 'throw_in');
 });
 
-test('FM 2D: inteligência tática dos bots adapta formação e postura ao placar, expulsão, substituições e pressão', () => {
+test('Motor autoritativo: inteligência tática dos bots gera MatchCommands reais e eventos sincronizados', () => {
   const { clubs, players } = generateAllSquads(createInitialClubs());
-  const botClub = clubs[2];
-  const botSquad = players.filter((p) => p.clubeId === botClub.id);
-  const botXI = botClub.tatica.titulares.map((id) => botSquad.find((p) => p.id === id)!).filter(Boolean);
+  const home = { ...clubs[0], ownerId: 'human_1', ownerName: 'Treinador' };
+  const away = clubs[2]; // Bot
+  const homeSquad = players.filter((p) => p.clubeId === home.id);
+  const awaySquad = players.filter((p) => p.clubeId === away.id);
 
-  // 1. Losing late -> switches to aggressive attacking formation + Atacar
-  const losingDecision = computeLiveBotVisualTactics({
+  const highBotConfig = { ...TEST_CONFIG, nivelBots: 95, intensidadeFadiga: 80 };
+  let foundBotTacticEvent = false;
+  let foundBotSubEvent = false;
+
+  for (let s = 202650; s < 202670; s++) {
+    const res = simulateMatch({
+      fixtureId: `bot_ai_auth_${s}`,
+      seed: s,
+      homeClub: home,
+      awayClub: away,
+      homeSquad,
+      awaySquad,
+      config: highBotConfig,
+      enableBotLiveAI: true,
+    });
+    const botTacticCmds = res.commands.filter((c) => c.source === 'bot_ai' && c.tipo === 'tactic');
+    const botSubCmds = res.commands.filter((c) => c.source === 'bot_ai' && c.tipo === 'substitution');
+
+    if (botTacticCmds.length > 0) {
+      const cmd = botTacticCmds[0];
+      const matchingEv = res.events.find(
+        (e) => e.tipo === 'tactic_change' && e.lado === cmd.lado && e.minuto === cmd.minuto
+      );
+      if (matchingEv?.tacticalChange?.source === 'bot_ai') {
+        foundBotTacticEvent = true;
+      }
+    }
+    if (botSubCmds.length > 0) {
+      const cmd = botSubCmds[0];
+      const matchingSub = res.events.find(
+        (e) =>
+          e.tipo === 'substitution' &&
+          e.lado === cmd.lado &&
+          e.minuto === cmd.minuto &&
+          e.playerId === cmd.playerInId &&
+          e.secondaryPlayerId === cmd.playerOutId
+      );
+      if (matchingSub) {
+        foundBotSubEvent = true;
+      }
+    }
+    if (foundBotTacticEvent && foundBotSubEvent) break;
+  }
+
+  assert.ok(foundBotTacticEvent, 'IA do bot deve emitir MatchCommand + evento tactic_change autoritativo');
+  assert.ok(foundBotSubEvent, 'IA do bot deve emitir MatchCommand + evento substitution sincronizado');
+
+  // Verify deprecated client visual helper is strictly pass-through and never overrides engine
+  const passthrough = computeLiveBotVisualTactics({
     baseFormation: '4-4-2',
-    basePosture: 'Equilibrado',
-    baseModel: 'Equilibrado',
-    minute: 66,
-    goalsFor: 0,
-    goalsAgainst: 1,
-    redCardsFor: 0,
-    redCardsAgainst: 0,
-    activePlayers: botXI,
-    possessionPct: 48,
-    shotsFor: 6,
-    shotsAgainst: 7,
-    clubSeed: botClub.id,
-  });
-  assert.equal(losingDecision.posture, 'Atacar');
-  assert.ok(losingDecision.formation === '3-4-3' || losingDecision.formation === '3-5-2');
-  assert.ok(losingDecision.tacticalNote);
-
-  // 2. Winning late -> drops into protective 5-3-2 / 4-1-4-1 + Defender + Contra-ataque
-  const winningDecision = computeLiveBotVisualTactics({
-    baseFormation: '4-3-3',
     basePosture: 'Equilibrado',
     baseModel: 'Posse de bola',
     minute: 76,
-    goalsFor: 2,
-    goalsAgainst: 1,
-    redCardsFor: 0,
-    redCardsAgainst: 0,
-    activePlayers: botXI,
-    possessionPct: 52,
-    shotsFor: 10,
-    shotsAgainst: 8,
-    clubSeed: botClub.id,
-  });
-  assert.equal(winningDecision.formation, '5-3-2');
-  assert.equal(winningDecision.posture, 'Defender');
-  assert.equal(winningDecision.model, 'Contra-ataque');
-
-  // 3. Red card -> immediate compact reorganization
-  const redDecision = computeLiveBotVisualTactics({
-    baseFormation: '4-3-3',
-    basePosture: 'Atacar',
-    baseModel: 'Posse de bola',
-    minute: 42,
-    goalsFor: 1,
-    goalsAgainst: 1,
+    goalsFor: 0,
+    goalsAgainst: 2,
     redCardsFor: 1,
     redCardsAgainst: 0,
-    activePlayers: botXI,
-    possessionPct: 45,
-    shotsFor: 5,
-    shotsAgainst: 6,
-    clubSeed: botClub.id,
-  });
-  assert.equal(redDecision.formation, '4-1-4-1');
-  assert.equal(redDecision.posture, 'Defender');
-
-  // 4. Opponent heavy territorial pressure -> adapts to absorb & counter
-  const underPressureDecision = computeLiveBotVisualTactics({
-    baseFormation: '4-3-3',
-    basePosture: 'Equilibrado',
-    baseModel: 'Posse de bola',
-    minute: 38,
-    goalsFor: 0,
-    goalsAgainst: 0,
-    redCardsFor: 0,
-    redCardsAgainst: 0,
-    activePlayers: botXI,
-    possessionPct: 35,
+    activePlayers: [],
+    possessionPct: 40,
     shotsFor: 2,
-    shotsAgainst: 9,
-    clubSeed: botClub.id,
+    shotsAgainst: 10,
+    clubSeed: away.id,
   });
-  assert.equal(underPressureDecision.formation, '4-1-4-1');
-  assert.equal(underPressureDecision.model, 'Contra-ataque');
+  assert.equal(passthrough.formation, '4-4-2');
+  assert.equal(passthrough.posture, 'Equilibrado');
+  assert.equal(passthrough.model, 'Posse de bola');
 });
 
 test('63. Outras Despesas: manutenção de estádio nos jogos em casa (retirado da bilheteria conforme o estádio), logística visitante e manutenção mensal de CT/Base/DM', () => {

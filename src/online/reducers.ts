@@ -1,4 +1,10 @@
 import { computeCanonicalStateHash } from '../engine/authoritative/stateHash';
+import { aggregateMatchEvents } from '../engine/liveStats';
+import {
+  compareMatchCommands,
+  sortMatchEventsChronologically,
+  toMatchTotalSeconds,
+} from '../engine/matchEvents';
 import { reconcileCareerIntegrity } from '../services/careerPersistence';
 import type {
   BidEntry,
@@ -593,20 +599,59 @@ export function applyCareerEvent(
       };
     }
 
+function upsertLiveCommand(
+  existing: MatchCommand[],
+  incoming: MatchCommand
+): MatchCommand[] {
+  const filtered = incoming.id
+    ? existing.filter((c) => c.id !== incoming.id)
+    : existing;
+  return [...filtered, incoming].sort(compareMatchCommands);
+}
+
     case 'match_command_queued': {
       const fixtureId = String(d.fixtureId ?? '');
-      const minuto = Number(d.minute ?? 1);
+      const minuto = Math.max(1, Math.min(120, Math.floor(Number(d.minute ?? 1))));
+      const segundo = Math.max(0, Math.min(59, Math.floor(Number(d.second ?? 0))));
+      const commandSeq =
+        typeof d.commandSeq === 'number' && Number.isFinite(d.commandSeq)
+          ? d.commandSeq
+          : undefined;
+      const commandId =
+        typeof d.commandId === 'string' && d.commandId.trim() ? d.commandId.trim() : undefined;
       const lado = d.side === 'away' ? 'away' : 'home';
       const tipo = (d.type as MatchCommand['tipo']) ?? 'tactic';
+      const rawPayload = (d.payload ?? d.payload_json ?? {}) as Record<string, unknown>;
       if (!fixtureId) return { state, applied: false };
       const existing = state.liveCommands[fixtureId] ?? [];
-      const cmd: MatchCommand = { minuto, lado, tipo, source: 'human' };
+      const cmd: MatchCommand = {
+        ...(commandId ? { id: commandId } : {}),
+        minuto,
+        segundo,
+        ...(commandSeq !== undefined ? { commandSeq } : {}),
+        lado,
+        tipo,
+        ...(typeof rawPayload.playerOutId === 'string' ? { playerOutId: rawPayload.playerOutId } : {}),
+        ...(typeof rawPayload.playerInId === 'string' ? { playerInId: rawPayload.playerInId } : {}),
+        ...(typeof rawPayload.swapSlotA === 'number' ? { swapSlotA: rawPayload.swapSlotA } : {}),
+        ...(typeof rawPayload.swapSlotB === 'number' ? { swapSlotB: rawPayload.swapSlotB } : {}),
+        ...(typeof rawPayload.novoModelo === 'string'
+          ? { novoModelo: rawPayload.novoModelo as MatchCommand['novoModelo'] }
+          : {}),
+        ...(typeof rawPayload.novaPostura === 'string'
+          ? { novaPostura: rawPayload.novaPostura as MatchCommand['novaPostura'] }
+          : {}),
+        ...(typeof rawPayload.novaFormacao === 'string'
+          ? { novaFormacao: rawPayload.novaFormacao as MatchCommand['novaFormacao'] }
+          : {}),
+        source: 'human',
+      };
       return {
         state: {
           ...state,
           liveCommands: {
             ...state.liveCommands,
-            [fixtureId]: [...existing, cmd].sort((a, b) => a.minuto - b.minuto),
+            [fixtureId]: upsertLiveCommand(existing, cmd),
           },
         },
         applied: true,
@@ -645,32 +690,79 @@ export function applyCareerEvent(
 
     case 'fixture_rev': {
       const fixtureId = String(d.fixtureId ?? '');
-      const fromMinute = Number(d.fromMinute ?? 1);
+      const fromMinute = Math.max(1, Math.floor(Number(d.fromMinute ?? 1)));
+      const fromSecond = Math.max(0, Math.min(59, Math.floor(Number(d.fromSecond ?? 0))));
+      const cutTotalSec = toMatchTotalSeconds(fromMinute, fromSecond);
       const homeGoals = Number(d.homeGoals ?? 0);
       const awayGoals = Number(d.awayGoals ?? 0);
       const tailEvents = Array.isArray(d.tailEvents)
         ? (d.tailEvents as MatchEvent[])
         : [];
+      const rawCommand =
+        d.command && typeof d.command === 'object'
+          ? (d.command as MatchCommand)
+          : null;
       if (!fixtureId) return { state, applied: false };
 
-      const mergeEvents = (existing: MatchEvent[]): MatchEvent[] => {
-        if (tailEvents.length === 0) return existing;
-        return [
-          ...existing.filter((e) => e.minuto < fromMinute),
+      let nextLiveCommands = state.liveCommands;
+      if (rawCommand) {
+        const normalizedCommand: MatchCommand = {
+          ...rawCommand,
+          ...(typeof d.commandId === 'string' ? { id: d.commandId } : {}),
+          minuto: fromMinute,
+          segundo: fromSecond,
+          ...(typeof d.commandSeq === 'number' ? { commandSeq: d.commandSeq } : {}),
+        };
+        const existingCmds = state.liveCommands[fixtureId] ?? [];
+        nextLiveCommands = {
+          ...state.liveCommands,
+          [fixtureId]: upsertLiveCommand(existingCmds, normalizedCommand),
+        };
+      }
+
+      const mergeFixtureResult = (res: NonNullable<CareerState['fixtures'][number]['result']>) => {
+        if (tailEvents.length === 0) {
+          return { ...res, homeGoals, awayGoals };
+        }
+        const prefix = res.events.filter((e) => {
+          const evSec = toMatchTotalSeconds(e.minuto, e.segundo);
+          if (fromSecond < 59) return evSec < cutTotalSec;
+          return (
+            evSec <= cutTotalSec &&
+            !(
+              e.minuto === fromMinute &&
+              (e.segundo ?? 0) === 59 &&
+              e.tacticalChange?.source === 'human'
+            )
+          );
+        });
+        const mergedEvents = sortMatchEventsChronologically([
+          ...prefix,
           ...tailEvents,
-        ];
+        ]);
+        const aggregated = aggregateMatchEvents(mergedEvents, {
+          homeClubId: res.homeClubId,
+          awayClubId: res.awayClubId,
+          isFinished: true,
+        });
+        return {
+          ...res,
+          homeGoals,
+          awayGoals,
+          homeStats: aggregated.homeStats,
+          awayStats: aggregated.awayStats,
+          shots: aggregated.shots,
+          heatmapPoints: aggregated.heatmapPoints,
+          playerMatchStats: aggregated.playerMatchStats,
+          events: mergedEvents,
+        };
       };
 
       const fixtures = state.fixtures.map((f) => {
         if (f.id !== fixtureId || !f.result) return f;
         return {
           ...f,
-          result: {
-            ...f.result,
-            homeGoals,
-            awayGoals,
-            events: mergeEvents(f.result.events),
-          },
+          result: mergeFixtureResult(f.result),
         };
       });
 
@@ -678,17 +770,12 @@ export function applyCareerEvent(
         if (f.id !== fixtureId || !f.result) return f;
         return {
           ...f,
-          result: {
-            ...f.result,
-            homeGoals,
-            awayGoals,
-            events: mergeEvents(f.result.events),
-          },
+          result: mergeFixtureResult(f.result),
         };
       });
 
       return {
-        state: { ...state, fixtures, liveCupFixtures },
+        state: { ...state, liveCommands: nextLiveCommands, fixtures, liveCupFixtures },
         applied: true,
       };
     }

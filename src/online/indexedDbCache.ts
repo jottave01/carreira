@@ -1,4 +1,5 @@
 import type { AuthoritativeCheckpointEnvelope } from '../engine/authoritative/checkpoint';
+import { MATCH_ENGINE_VERSION } from '../engine/matchEngine';
 import type { MatchResult, NewsItem } from '../types/domain';
 
 const DB_NAME = 'br26_online_cache_v1';
@@ -151,7 +152,7 @@ export async function setCachedCheckpoint(
 }
 
 function replayKey(careerId: string, fixtureId: string, rev: number): string {
-  return `${careerId}:${fixtureId}:${rev}`;
+  return `${MATCH_ENGINE_VERSION}:${careerId}:${fixtureId}:${rev}`;
 }
 
 export async function getCachedReplay<T = MatchResult>(

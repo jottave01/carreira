@@ -5,20 +5,28 @@ import {
   decodeAuthoritativeCheckpoint,
   recalculateMatchTail,
   reconcileCareerIntegrity,
+  resolveAuthoritativeCommandInstant,
+  simulateDeterministicLiveFixture,
 } from '../_shared/engine.bundle.js';
 
 const BUCKET = 'career-data';
 
 function mapDbCommandsToEngine(
   rows: Array<{
+    id: string;
     minute: number;
+    second?: number | null;
+    command_seq?: number | null;
     side: 'home' | 'away';
     command_type: string;
     payload_json: Record<string, unknown> | null;
   }>
 ) {
   return rows.map((row) => ({
+    id: row.id,
     minuto: row.minute,
+    segundo: typeof row.second === 'number' ? row.second : 0,
+    commandSeq: typeof row.command_seq === 'number' ? row.command_seq : undefined,
     lado: row.side,
     tipo: row.command_type,
     playerOutId: row.payload_json?.playerOutId,
@@ -45,7 +53,9 @@ Deno.serve(async (req: Request) => {
     const body = await req.json().catch(() => ({}));
     const careerId = String(body?.careerId ?? '').trim();
     const fixtureId = String(body?.fixtureId ?? '').trim();
-    const fromMinute = Number(body?.fromMinute ?? 1);
+    const commandId = typeof body?.commandId === 'string' ? body.commandId.trim() : '';
+    const fromMinute = Math.max(1, Math.floor(Number(body?.fromMinute ?? 1)));
+    const fromSecond = Math.max(0, Math.min(59, Math.floor(Number(body?.fromSecond ?? 0))));
 
     if (!careerId || !fixtureId) {
       return jsonResponse({ error: 'careerId e fixtureId são obrigatórios.' }, 400);
@@ -63,14 +73,24 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Carreira não encontrada.' }, 404);
     }
 
-    const [{ data: cmdRows }, cpData] = await Promise.all([
+    const [{ data: cmdRows }, { data: roundStartedRow }, cpData] = await Promise.all([
       admin
         .from('match_commands')
-        .select('minute, side, command_type, payload_json')
+        .select('id, minute, second, command_seq, side, command_type, payload_json, created_at')
         .eq('career_id', careerId)
         .eq('fixture_id', fixtureId)
         .order('minute', { ascending: true })
+        .order('second', { ascending: true })
+        .order('command_seq', { ascending: true })
         .order('created_at', { ascending: true }),
+      admin
+        .from('career_events')
+        .select('payload')
+        .eq('career_id', careerId)
+        .eq('kind', 'round_started')
+        .order('seq', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
       careerRow.checkpoint_path
         ? admin.storage.from(BUCKET).download(careerRow.checkpoint_path)
         : Promise.resolve({ data: null }),
@@ -87,12 +107,47 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ ok: true, skipped: true, reason: 'no_commands' });
     }
 
-    const matchingAtMinute = engineCommands.filter((c) => c.minuto === fromMinute);
-    const latestCmd =
-      matchingAtMinute.length > 0
-        ? matchingAtMinute[matchingAtMinute.length - 1]
-        : engineCommands[engineCommands.length - 1];
-    const priorCmds = engineCommands.filter((c) => c !== latestCmd);
+    let targetCmd =
+      (commandId ? engineCommands.find((c) => c.id === commandId) : undefined) ??
+      engineCommands
+        .filter((c) => c.minuto === fromMinute && (c.segundo ?? 0) === fromSecond)
+        .at(-1) ??
+      engineCommands.filter((c) => c.minuto === fromMinute).at(-1) ??
+      engineCommands[engineCommands.length - 1];
+
+    const priorCmds = engineCommands.filter((c) => c !== targetCmd);
+
+    // Authoritative server clock guard: if network delay placed client instant in the past,
+    // clamp cleanly forward to the current safe server timeline instant.
+    const kickoffAtRaw = Number((roundStartedRow?.payload as Record<string, unknown> | null)?.kickoffAt ?? 0);
+    if (Number.isFinite(kickoffAtRaw) && kickoffAtRaw > 0) {
+      const priorResult = simulateDeterministicLiveFixture(state, fixtureId, priorCmds);
+      if (priorResult && priorResult.events.length > 0) {
+        const resolved = resolveAuthoritativeCommandInstant(
+          priorResult.events,
+          targetCmd.minuto,
+          targetCmd.segundo ?? 0,
+          Date.now() - kickoffAtRaw
+        );
+        if (
+          resolved.clamped &&
+          (resolved.minuto !== targetCmd.minuto || resolved.segundo !== (targetCmd.segundo ?? 0))
+        ) {
+          targetCmd = {
+            ...targetCmd,
+            minuto: resolved.minuto,
+            segundo: resolved.segundo,
+          };
+          if (targetCmd.id) {
+            await admin
+              .from('match_commands')
+              .update({ minute: resolved.minuto, second: resolved.segundo })
+              .eq('id', targetCmd.id)
+              .eq('career_id', careerId);
+          }
+        }
+      }
+    }
 
     const { data: fxRow } = await admin
       .from('fixtures')
@@ -105,7 +160,7 @@ Deno.serve(async (req: Request) => {
 
     const tailOut = recalculateMatchTail(state, {
       fixtureId,
-      command: latestCmd,
+      command: targetCmd,
       existingCommands: priorCmds,
       rev: nextRev,
     });
@@ -115,11 +170,12 @@ Deno.serve(async (req: Request) => {
       {
         p_career_id: careerId,
         p_fixture_id: fixtureId,
-        p_from_minute: latestCmd.minuto,
+        p_from_minute: targetCmd.minuto,
+        p_from_second: targetCmd.segundo ?? 0,
         p_replay_path: null,
         p_tail_payload: {
           ...tailOut.fixtureRevPayload,
-          tailEvents: tailOut.tailEvents.slice(0, 60),
+          tailEvents: tailOut.tailEvents,
         },
       }
     );
@@ -130,7 +186,9 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({
       ok: true,
       fixtureId,
-      fromMinute: latestCmd.minuto,
+      commandId: targetCmd.id ?? null,
+      fromMinute: targetCmd.minuto,
+      fromSecond: targetCmd.segundo ?? 0,
       rev: commitRes?.rev ?? nextRev,
       seq: commitRes?.seq ?? null,
     });

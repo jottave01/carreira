@@ -24,6 +24,12 @@ import {
   computeHomeStadiumMaintenanceCost,
 } from '../matchEconomy';
 import { simulateMatch } from '../matchEngine';
+import {
+  compareMatchCommands,
+  computeCurrentCommandInstant,
+  toMatchTotalSeconds,
+} from '../matchEvents';
+import { buildMatchTimeline, computeClockDerivedPlayhead } from '../../online/liveMatchTimeline';
 import { mergeAndPruneNotifications } from '../notifications';
 import { FINANCE_LEDGER_MAX_RECORDS, settleCupPrizesAndTrophies } from '../prizeEconomy';
 import { computeStandings } from '../schedule';
@@ -657,7 +663,7 @@ export function simulateDeterministicLiveFixture(
   const rankByClub = new Map<string, number>();
   standings.forEach((row, idx) => rankByClub.set(row.clubId, idx + 1));
 
-  const sorted = [...commands].sort((a, b) => a.minuto - b.minuto);
+  const sorted = [...commands].sort(compareMatchCommands);
   return simulateMatch({
     fixtureId: fixture.id,
     seed: fixture.seed,
@@ -676,8 +682,88 @@ export function simulateDeterministicLiveFixture(
 }
 
 /**
- * Recalculates only the tail (`minuto >= command.minuto`) of a live fixture,
- * keeping all goals and events strictly before `command.minuto` immutable.
+ * Validates and snaps a requested `(minuto, segundo)` command instant against the authoritative
+ * server timeline clock so network latency never applies a command in the past.
+ */
+export function resolveAuthoritativeCommandInstant(
+  events: MatchEvent[],
+  requestedMinute: number,
+  requestedSecond = 0,
+  elapsedMs?: number | null
+): {
+  minuto: number;
+  segundo: number;
+  clamped: boolean;
+} {
+  const reqMin = Math.max(1, Math.min(120, Math.floor(requestedMinute)));
+  const reqSec = Math.max(0, Math.min(59, Math.floor(requestedSecond)));
+
+  if (
+    typeof elapsedMs !== 'number' ||
+    !Number.isFinite(elapsedMs) ||
+    elapsedMs <= 0 ||
+    events.length === 0
+  ) {
+    return { minuto: reqMin, segundo: reqSec, clamped: false };
+  }
+
+  const timeline = buildMatchTimeline(events);
+  const playhead = computeClockDerivedPlayhead(timeline, elapsedMs);
+  let safeInstant: { minuto: number; segundo: number };
+
+  if (playhead.halftimeSecondsLeft !== null && playhead.halftimeSecondsLeft > 0) {
+    safeInstant = { minuto: 45, segundo: 59 };
+  } else {
+    const curEv = events[Math.min(playhead.index, events.length - 1)];
+    const nextEv =
+      playhead.index + 1 < events.length ? events[playhead.index + 1] : null;
+    if (curEv?.tipo === 'penalty_awarded') {
+      const paired = events
+        .slice(playhead.index + 1)
+        .find(
+          (e) =>
+            (curEv.playId && e.playId === curEv.playId) ||
+            e.tipo === 'penalty_goal' ||
+            e.tipo === 'penalty_missed'
+        );
+      if (paired) {
+        safeInstant = {
+          minuto: Math.max(1, Math.floor(paired.minuto)),
+          segundo: Math.min(59, Math.max(0, Math.floor(paired.segundo ?? 0) + 1)),
+        };
+      } else {
+        safeInstant = computeCurrentCommandInstant(
+          curEv,
+          nextEv,
+          playhead.progress,
+          false
+        );
+      }
+    } else {
+      safeInstant = computeCurrentCommandInstant(
+        curEv,
+        nextEv,
+        playhead.progress,
+        false
+      );
+    }
+  }
+
+  const reqTotal = toMatchTotalSeconds(reqMin, reqSec);
+  const safeTotal = toMatchTotalSeconds(safeInstant.minuto, safeInstant.segundo);
+  if (reqTotal < safeTotal) {
+    return {
+      minuto: safeInstant.minuto,
+      segundo: safeInstant.segundo,
+      clamped: true,
+    };
+  }
+  return { minuto: reqMin, segundo: reqSec, clamped: false };
+}
+
+/**
+ * Recalculates only the tail (`(minuto, segundo) >= command`) of a live fixture,
+ * keeping all goals and events strictly before that instant immutable.
  */
 export function recalculateMatchTail(
   state: CareerState,
@@ -695,6 +781,10 @@ export function recalculateMatchTail(
   fixtureRevPayload: {
     fixtureId: string;
     fromMinute: number;
+    fromSecond: number;
+    commandId?: string;
+    commandSeq?: number;
+    command: MatchCommand;
     rev: number;
     scoreline: Array<[number, number, number]>;
     homeGoals: number;
@@ -711,10 +801,13 @@ export function recalculateMatchTail(
     throw new Error(`Partida ${fixtureId} não encontrada.`);
   }
 
+  const filteredExisting = command.id
+    ? existingCommands.filter((c) => c.id !== command.id)
+    : existingCommands;
   const basePreviousResult =
     currentResult ??
     (fixture.result && fixture.result.events.length > 0 ? fixture.result : undefined) ??
-    simulateDeterministicLiveFixture(state, fixtureId, existingCommands) ??
+    simulateDeterministicLiveFixture(state, fixtureId, filteredExisting) ??
     undefined;
 
   const homeResolved = resolveAnyClubAndSquadForLiveMatch(
@@ -735,9 +828,7 @@ export function recalculateMatchTail(
     throw new Error(`Elencos da partida ${fixtureId} não resolvidos.`);
   }
 
-  const nextCmds = [...existingCommands, command].sort(
-    (a, b) => a.minuto - b.minuto
-  );
+  const nextCmds = [...filteredExisting, command].sort(compareMatchCommands);
   const effHome = buildEffectiveClubForMatch(
     homeResolved.club,
     homeResolved.squad,
@@ -759,6 +850,9 @@ export function recalculateMatchTail(
   const rankByClub = new Map<string, number>();
   standings.forEach((row, idx) => rankByClub.set(row.clubId, idx + 1));
 
+  const cutMinute = command.minuto;
+  const cutSecond = command.segundo ?? 0;
+
   const updatedResult = simulateMatch({
     fixtureId: fixture.id,
     seed: fixture.seed,
@@ -769,7 +863,8 @@ export function recalculateMatchTail(
     config: state.config,
     commands: nextCmds,
     previousResult: basePreviousResult,
-    resimulateFromMinute: command.minuto,
+    resimulateFromMinute: cutMinute,
+    resimulateFromSecond: cutSecond,
     homeRank: rankByClub.get(effHome.id) ?? 10,
     awayRank: rankByClub.get(effAway.id) ?? 10,
     roundNumber: fixture.rodada,
@@ -777,9 +872,17 @@ export function recalculateMatchTail(
     stageLabel: fixture.stageLabel,
   });
 
-  const tailEvents = updatedResult.events.filter(
-    (e) => e.minuto >= command.minuto
-  );
+  const cutTotalSec = toMatchTotalSeconds(cutMinute, cutSecond);
+  const tailEvents = updatedResult.events.filter((e) => {
+    const evSec = toMatchTotalSeconds(e.minuto, e.segundo);
+    if (cutSecond < 59) return evSec >= cutTotalSec;
+    return (
+      evSec > cutTotalSec ||
+      (e.minuto === cutMinute &&
+        (e.segundo ?? 0) === 59 &&
+        e.tacticalChange?.source === 'human')
+    );
+  });
   const scoreline = extractMatchScoreline(updatedResult);
 
   return {
@@ -788,7 +891,11 @@ export function recalculateMatchTail(
     scoreline,
     fixtureRevPayload: {
       fixtureId,
-      fromMinute: command.minuto,
+      fromMinute: cutMinute,
+      fromSecond: cutSecond,
+      commandId: command.id,
+      commandSeq: command.commandSeq,
+      command,
       rev,
       scoreline,
       homeGoals: updatedResult.homeGoals,

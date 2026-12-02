@@ -137,6 +137,19 @@ class LivePlaybackStore {
     });
   }
 
+  advanceToIndex(fixtureId: string, nextIndex: number): void {
+    this.setState((prev) => {
+      if (prev.fixtureId !== fixtureId) return prev;
+      const safeNext = Math.max(prev.index, nextIndex);
+      if (prev.index === safeNext && prev.progress === 0) return prev;
+      return {
+        ...prev,
+        index: safeNext,
+        progress: 0,
+      };
+    });
+  }
+
   markEventHandled(eventId: string): void {
     this.setState((prev) =>
       prev.lastHandledEventId === eventId

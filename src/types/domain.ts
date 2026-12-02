@@ -334,6 +334,13 @@ export type MatchEventType =
   | 'pass'
   | 'cross'
   | 'dribble'
+  | 'tackle'
+  | 'interception'
+  | 'clearance'
+  | 'block'
+  | 'offside'
+  | 'throw_in'
+  | 'gk_action'
   | 'shot_saved'
   | 'shot_off'
   | 'shot_post'
@@ -348,10 +355,179 @@ export type MatchEventType =
   | 'substitution'
   | 'injury'
   | 'tactic_change'
+  | 'swap_positions'
   | 'halftime'
   | 'second_half'
   | 'added_time'
   | 'fulltime';
+
+export type MatchPlaySubType =
+  // Construção e troca de passes
+  | 'short_pass'
+  | 'build_up_back'
+  | 'cb_recycle'
+  | 'dm_pivot_pass'
+  | 'one_two_wall_pass'
+  | 'first_time_pass'
+  | 'through_ball'
+  | 'line_breaking_pass'
+  | 'long_switch'
+  | 'long_ball_aerial'
+  | 'diagonal_pass'
+  | 'third_man_run'
+  | 'press_escape_pass'
+  | 'possession_retention'
+  | 'corridor_progression'
+  // Jogadas ofensivas
+  | 'individual_dribble'
+  | 'direction_change_dribble'
+  | 'feint_dribble'
+  | 'explosive_burst'
+  | 'fullback_overlap'
+  | 'byline_run'
+  | 'low_cross'
+  | 'lofted_cross'
+  | 'early_cross'
+  | 'combination_play'
+  | 'cut_inside'
+  | 'cutback_pass'
+  | 'midfield_infiltration'
+  | 'counter_carry'
+  | 'numerical_superiority_attack'
+  | 'positional_attack'
+  | 'shot_long_range'
+  | 'shot_inside_box'
+  | 'shot_header'
+  | 'shot_first_time'
+  | 'rebound_shot'
+  | 'second_ball_duel'
+  // Ações defensivas
+  | 'high_press_win'
+  | 'ball_carrier_press'
+  | 'defensive_cover'
+  | 'interception'
+  | 'anticipation'
+  | 'tackle_win'
+  | 'shot_blocked'
+  | 'cross_cleared'
+  | 'defensive_retreat'
+  | 'defensive_recomposition'
+  | 'counter_press'
+  | 'low_block_clearance'
+  | 'midfield_recovery'
+  // Goleiros
+  | 'gk_simple_save'
+  | 'gk_diving_save'
+  | 'gk_parry_rebound'
+  | 'gk_two_stage_save'
+  | 'gk_sweep_rush'
+  | 'gk_cross_claim'
+  | 'gk_short_distribution'
+  | 'gk_long_distribution'
+  | 'gk_counter_launch'
+  | 'gk_rebound_reaction'
+  // Bolas paradas
+  | 'corner_short'
+  | 'corner_inswinger'
+  | 'corner_outswinger'
+  | 'free_kick_direct'
+  | 'free_kick_indirect'
+  | 'free_kick_crossed'
+  | 'penalty_setup'
+  | 'penalty_goal'
+  | 'penalty_saved'
+  | 'penalty_missed_wide'
+  | 'throw_in'
+  | 'set_piece_second_ball'
+  // Partida / Disciplina / Administração
+  | 'kickoff'
+  | 'second_half'
+  | 'halftime'
+  | 'added_time'
+  | 'fulltime'
+  | 'foul_tactical'
+  | 'yellow_card'
+  | 'red_card'
+  | 'offside'
+  | 'injury'
+  | 'substitution'
+  | 'tactic_change'
+  | 'swap_positions';
+
+export type MatchEventActionOutcome =
+  | 'completed'
+  | 'intercepted'
+  | 'tackled'
+  | 'blocked'
+  | 'cleared'
+  | 'saved'
+  | 'parried'
+  | 'post'
+  | 'off_target'
+  | 'goal'
+  | 'foul'
+  | 'offside'
+  | 'applied'
+  | 'neutral';
+
+export interface MatchEventStatDelta {
+  side: 'home' | 'away';
+  passAttempted?: number;
+  passCompleted?: number;
+  dribble?: number;
+  cross?: number;
+  tackle?: number;
+  interception?: number;
+  clearance?: number;
+  shot?: number;
+  shotOnTarget?: number;
+  goal?: number;
+  xg?: number;
+  corner?: number;
+  foul?: number;
+  yellowCard?: number;
+  redCard?: number;
+  offside?: number;
+  saveSide?: 'home' | 'away';
+  save?: number;
+  saveGkId?: string;
+}
+
+export interface MatchEventTacticalChange {
+  formation?: FormationName;
+  model?: GameModel;
+  posture?: LivePosture;
+  swapSlotA?: number;
+  swapSlotB?: number;
+  playerOutId?: string;
+  playerOutName?: string;
+  playerInId?: string;
+  playerInName?: string;
+  slotIndex?: number;
+  positionAssigned?: Position;
+  source?: 'human' | 'bot_ai';
+}
+
+export interface PlayerMatchStatLine {
+  playerId: string;
+  playerName: string;
+  clubId: string;
+  passesTentados: number;
+  passesCertos: number;
+  dribles: number;
+  cruzamentos: number;
+  desarmes: number;
+  interceptacoes: number;
+  finalizacoes: number;
+  finalizacoesNoGol: number;
+  gols: number;
+  assistencias: number;
+  defesas: number;
+  faltas: number;
+  amarelos: number;
+  vermelhos: number;
+  xg: number;
+}
 
 export interface PitchCoord {
   x: number; // 0..100 (left to right, home attacks right)
@@ -360,11 +536,18 @@ export interface PitchCoord {
 
 export interface MatchEvent {
   id: string;
+  seq?: number;
+  playId?: string;
+  playStep?: number;
   minuto: number;
   segundo: number;
   tempoExtra?: number;
   tipo: MatchEventType;
+  playSubType?: MatchPlaySubType;
+  actionOutcome?: MatchEventActionOutcome;
   lado: 'home' | 'away' | 'neutral';
+  possessionSide?: 'home' | 'away' | 'neutral';
+  possessionDurationSec?: number;
   clubId?: string;
   playerId?: string;
   playerName?: string;
@@ -372,13 +555,25 @@ export interface MatchEvent {
   secondaryPlayerName?: string;
   origem: PitchCoord;
   destino: PitchCoord;
+  actorStart?: PitchCoord;
+  actorEnd?: PitchCoord;
+  receiverStart?: PitchCoord;
+  receiverEnd?: PitchCoord;
+  ballHeightPeak?: number;
+  ballCurve?: number;
+  shotOutcome?: 'goal' | 'saved' | 'post' | 'off' | 'blocked';
+  statDelta?: MatchEventStatDelta;
+  tacticalChange?: MatchEventTacticalChange;
   xg?: number;
   texto: string;
   isHighlight?: boolean;
 }
 
 export interface MatchCommand {
+  id?: string;
   minuto: number;
+  segundo?: number;
+  commandSeq?: number;
   lado: 'home' | 'away';
   tipo: 'substitution' | 'tactic' | 'swap_positions';
   playerOutId?: string;
@@ -402,6 +597,13 @@ export interface MatchTeamStats {
   vermelhos: number;
   passesCertos: number;
   defesas: number;
+  passesTentados?: number;
+  precisaoPasses?: number;
+  dribles?: number;
+  cruzamentos?: number;
+  desarmes?: number;
+  interceptacoes?: number;
+  impedimentos?: number;
 }
 
 export interface MatchResult {
@@ -417,6 +619,7 @@ export interface MatchResult {
   events: MatchEvent[];
   commands: MatchCommand[];
   playerRatings: Record<string, number>;
+  playerMatchStats?: Record<string, PlayerMatchStatLine>;
   motmPlayerId: string;
   motmPlayerName: string;
   motmRating: number;
@@ -425,15 +628,20 @@ export interface MatchResult {
   cotaTvVisitante?: number;
   custoManutencaoEstadio?: number;
   shots: Array<{
+    eventId?: string;
+    playId?: string;
     lado: 'home' | 'away';
     x: number;
     y: number;
     xg: number;
-    outcome: 'goal' | 'saved' | 'post' | 'off';
+    outcome: 'goal' | 'saved' | 'post' | 'off' | 'blocked';
     playerName: string;
     minuto: number;
   }>;
   heatmapPoints: Array<{
+    eventId?: string;
+    playerId?: string;
+    minuto?: number;
     lado: 'home' | 'away';
     x: number;
     y: number;

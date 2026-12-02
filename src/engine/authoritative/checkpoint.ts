@@ -123,22 +123,42 @@ function compactFixtureForCheckpoint(f: Fixture, rodadaAtual: number): Fixture {
   const res = f.result;
   // Keep only goals on old rounds (< rodadaAtual); full replays live in Storage fixtures/<careerId>/<fixtureId>.json.gz
   const keepGoalsOnly = f.rodada < rodadaAtual;
-  const compactEvents = res.events.filter((e) =>
-    keepGoalsOnly
-      ? e.tipo === 'goal' || e.tipo === 'penalty_goal'
-      : e.tipo === 'goal' ||
-        e.tipo === 'penalty_goal' ||
-        e.tipo === 'red_card' ||
-        e.tipo === 'yellow_card' ||
-        e.tipo === 'injury' ||
-        e.tipo === 'substitution'
-  );
+  const compactEvents = res.events
+    .filter((e) =>
+      keepGoalsOnly
+        ? e.tipo === 'goal' || e.tipo === 'penalty_goal'
+        : e.tipo === 'goal' ||
+          e.tipo === 'penalty_goal' ||
+          e.tipo === 'red_card' ||
+          e.tipo === 'yellow_card' ||
+          e.tipo === 'injury' ||
+          e.tipo === 'substitution'
+    )
+    .map((e) => {
+      if (!keepGoalsOnly) return e;
+      // Archive only lightweight goal metadata for completed prior rounds to keep R38 checkpoint << 150 KB gz
+      const {
+        statDelta: _sd,
+        playId: _pid,
+        playStep: _ps,
+        possessionDurationSec: _pds,
+        ballHeightPeak: _bhp,
+        ballCurve: _bc,
+        actorStart: _as,
+        actorEnd: _ae,
+        receiverStart: _rs,
+        receiverEnd: _re,
+        ...minimal
+      } = e;
+      return minimal;
+    });
   return {
     ...f,
     result: {
       ...res,
       events: compactEvents,
       playerRatings: {},
+      playerMatchStats: undefined,
       shots: [],
       heatmapPoints: [],
       commands: [],

@@ -43,6 +43,7 @@ import {
   resolveAnyClubAndSquadForLiveMatch,
 } from '../engine/continentalCups';
 import { simulateMatch } from '../engine/matchEngine';
+import { compareMatchCommands } from '../engine/matchEvents';
 import {
   computeAwayMatchLogisticsCost,
   computeClubMonthlyWageCap,
@@ -890,10 +891,16 @@ export const CareerProvider: React.FC<{
     if (!isOnlineMode() || !state.activeMatchFixtureId) return;
     const fixtureId = state.activeMatchFixtureId;
     const rev = activeLiveMeta?.rev ?? 0;
-    const cmdsLen = (state.liveCommands[fixtureId] ?? []).length;
-    const key = `${state.config.id}:${fixtureId}:${rev}:${cmdsLen}`;
+    const cmds = state.liveCommands[fixtureId] ?? [];
+    const cmdsKey = cmds
+      .map(
+        (c) =>
+          `${c.id ?? ''}:${c.minuto}:${c.segundo ?? 0}:${c.commandSeq ?? 0}:${c.tipo}:${c.novaPostura ?? ''}:${c.novoModelo ?? ''}:${c.novaFormacao ?? ''}:${c.playerInId ?? ''}:${c.swapSlotA ?? ''}`
+      )
+      .join(',');
+    const key = `${state.config.id}:${fixtureId}:${rev}:${cmdsKey}`;
     const hasLoadedEvents = (activeLiveFixture?.result?.events?.length ?? 0) > 0;
-    if (loadedReplayKeyRef.current === key || (rev === 0 && cmdsLen === 0 && hasLoadedEvents)) {
+    if (loadedReplayKeyRef.current === key || (rev === 0 && cmds.length === 0 && hasLoadedEvents)) {
       return;
     }
 
@@ -950,7 +957,9 @@ export const CareerProvider: React.FC<{
           liveRoundMetaStore.getSnapshot().kickoffAtMs ??
           latestStateRef.current.liveMatchStartedAtMs;
         if (!kickoffAt) return;
-        const cacheKey = `${fixtureId}:${evs.length}:${evs[evs.length - 1]?.id ?? ''}`;
+        const liveRev = liveRoundMetaStore.getFixtureMeta(fixtureId)?.rev ?? 0;
+        const cmdsSig = (latestStateRef.current.liveCommands[fixtureId] ?? []).length;
+        const cacheKey = `${fixtureId}:${liveRev}:${cmdsSig}:${evs.length}:${evs[0]?.id ?? ''}:${evs[evs.length - 1]?.id ?? ''}`;
         if (!cachedTimelineRef.current || cachedTimelineRef.current.key !== cacheKey) {
           cachedTimelineRef.current = {
             key: cacheKey,
@@ -3463,9 +3472,19 @@ export const CareerProvider: React.FC<{
 
   const submitLiveMatchCommand = useCallback(
     (fixtureId: string, command: MatchCommand) => {
+      const normalizedCmd: MatchCommand = {
+        ...command,
+        minuto: Math.max(1, Math.min(120, Math.floor(command.minuto))),
+        segundo: Math.max(0, Math.min(59, Math.floor(command.segundo ?? 0))),
+      };
+
       if (isOnlineMode()) {
         const careerId = latestStateRef.current.config.id;
-        void dispatchOnlineMatchCommand({ careerId, fixtureId, command }).then((res) => {
+        void dispatchOnlineMatchCommand({
+          careerId,
+          fixtureId,
+          command: normalizedCmd,
+        }).then((res) => {
           if (!res.ok) {
             pushToast({
               titulo: 'Comando rejeitado pelo servidor',
@@ -3474,14 +3493,25 @@ export const CareerProvider: React.FC<{
             });
             return;
           }
+          const appliedMin = res.fromMinute ?? normalizedCmd.minuto;
+          const appliedSec = res.fromSecond ?? normalizedCmd.segundo ?? 0;
           pushToast({
-            titulo: 'Comando enviado ao servidor',
-            mensagem: `Aplicado a partir do minuto ${command.minuto}' para todos os técnicos.`,
+            titulo: 'Comando aplicado ao vivo',
+            mensagem: `Confirmado em ${appliedMin}'${String(appliedSec).padStart(2, '0')} para todos os técnicos.`,
             tipo: 'sucesso',
           });
         });
         return;
       }
+
+      let advanceTargetIdx: number | null = null;
+      const snapshotBefore = livePlaybackStore.getSnapshot();
+      const curPlayIdx =
+        snapshotBefore.fixtureId === fixtureId ? snapshotBefore.index : 0;
+      const isHalftimeNow =
+        snapshotBefore.fixtureId === fixtureId &&
+        snapshotBefore.halftimeSecondsLeft !== null &&
+        snapshotBefore.halftimeSecondsLeft > 0;
 
       setState((prev) => {
         const isCupFixture = Boolean(prev.liveCupFixtures?.some((f) => f.id === fixtureId));
@@ -3511,7 +3541,14 @@ export const CareerProvider: React.FC<{
         const awaySquad = awayResolved.squad;
 
         const existingCmds = prev.liveCommands[fixtureId] ?? [];
-        const nextCmds = [...existingCmds, command].sort((a, b) => a.minuto - b.minuto);
+        const nextSeq =
+          existingCmds.reduce((m, c) => Math.max(m, c.commandSeq ?? 0), 0) + 1;
+        const enrichedCommand: MatchCommand = {
+          ...normalizedCmd,
+          id: normalizedCmd.id ?? `local_cmd_${fixtureId}_${nextSeq}`,
+          commandSeq: normalizedCmd.commandSeq ?? nextSeq,
+        };
+        const nextCmds = [...existingCmds, enrichedCommand].sort(compareMatchCommands);
 
         const effHome: Club =
           homeClub.ownerId === null
@@ -3526,7 +3563,7 @@ export const CareerProvider: React.FC<{
         const rankByClub = new Map<string, number>();
         currentStandings.forEach((row, idx) => rankByClub.set(row.clubId, idx + 1));
 
-        // Lock all events, goals & stats strictly before `command.minuto` so no scored goal can EVER disappear!
+        // Lock all events, goals & stats strictly before `(minuto, segundo)` so nothing in the past changes
         const updatedResult = simulateMatch({
           fixtureId: fixture.id,
           seed: fixture.seed,
@@ -3537,11 +3574,30 @@ export const CareerProvider: React.FC<{
           config: prev.config,
           commands: nextCmds,
           previousResult: fixture.result,
-          resimulateFromMinute: command.minuto,
+          resimulateFromMinute: enrichedCommand.minuto,
+          resimulateFromSecond: enrichedCommand.segundo ?? 0,
           homeRank: rankByClub.get(homeClub.id) ?? 10,
           awayRank: rankByClub.get(awayClub.id) ?? 10,
           roundNumber: fixture.rodada,
+          competitionId: fixture.competitionId,
+          stageLabel: fixture.stageLabel,
         });
+
+        if (!isHalftimeNow) {
+          const targetSec = enrichedCommand.segundo ?? 0;
+          const idx = updatedResult.events.findIndex(
+            (ev, i) =>
+              i > curPlayIdx &&
+              ev.minuto === enrichedCommand.minuto &&
+              (ev.segundo ?? 0) === targetSec &&
+              (ev.tipo === 'tactic_change' ||
+                ev.tipo === 'substitution' ||
+                ev.tipo === 'swap_positions')
+          );
+          if (idx !== -1) {
+            advanceTargetIdx = idx;
+          }
+        }
 
         if (isCupFixture && prev.liveCupFixtures) {
           return {
@@ -3561,21 +3617,26 @@ export const CareerProvider: React.FC<{
           ),
         };
       });
+
+      if (advanceTargetIdx !== null) {
+        livePlaybackStore.advanceToIndex(fixtureId, advanceTargetIdx);
+      }
+
       const toastTitle =
-        command.tipo === 'substitution'
+        normalizedCmd.tipo === 'substitution'
           ? 'Substituição aplicada'
-          : command.tipo === 'swap_positions'
+          : normalizedCmd.tipo === 'swap_positions'
             ? 'Posições invertidas em campo'
-            : command.novaPostura
-              ? `Postura: ${command.novaPostura}`
-              : command.novoModelo
-                ? `Estilo: ${command.novoModelo}`
-                : command.novaFormacao
-                  ? `Formação: ${command.novaFormacao}`
+            : normalizedCmd.novaPostura
+              ? `Postura: ${normalizedCmd.novaPostura}`
+              : normalizedCmd.novoModelo
+                ? `Estilo: ${normalizedCmd.novoModelo}`
+                : normalizedCmd.novaFormacao
+                  ? `Formação: ${normalizedCmd.novaFormacao}`
                   : 'Ajuste tático aplicado';
       pushToast({
         titulo: toastTitle,
-        mensagem: `Aplicado no minuto ${command.minuto}' e sincronizado com o campo 2D.`,
+        mensagem: `Aplicado imediatamente em ${normalizedCmd.minuto}'${String(normalizedCmd.segundo ?? 0).padStart(2, '0')} no campo 2D.`,
         tipo: 'info',
       });
     },
