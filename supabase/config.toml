@@ -1,0 +1,29 @@
+# Supabase Project Configuration — Brasileirão 2026 Modo Carreira Multiplayer
+# Recognized automatically by Supabase CLI and Antigravity Supabase MCP.
+# Add your project keys via Antigravity MCP / .env when ready to connect Postgres.
+
+project_id = "qlitgonwzlaroqvhxjku"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 17
+
+[db.migrations]
+enabled = true
+schema_paths = ["./migrations"]
+
+[realtime]
+enabled = true
+
+[auth]
+enabled = true
+site_url = "http://localhost:3000"
+additional_redirect_urls = ["http://localhost:3000"]
+enable_signup = false

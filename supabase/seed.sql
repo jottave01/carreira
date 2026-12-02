@@ -1,0 +1,12 @@
+-- =============================================================================
+-- Brasileirão 2026 — Seed Notes
+-- =============================================================================
+-- All 20 Série A clubs, squads, and international market pool players are seeded
+-- dynamically per `career_id` when a user creates a career room, ensuring 100%
+-- isolation between independent careers (no shared mutable rows across careers).
+--
+-- Apply migrations in order via Antigravity Supabase MCP or Supabase CLI:
+--   1. supabase/migrations/20260101000000_brasileirao_multiplayer_schema.sql
+--   2. supabase/migrations/20260102000000_career_isolation_and_transfers.sql
+-- =============================================================================
+select 'Brasileirao 2026 schema ready' as status;

@@ -1,0 +1,8 @@
+{
+  "name": "Brasileirão 2026 — Modo Carreira",
+  "description": "Simulador multiplayer de gestão de futebol do Brasileirão Série A 2026 com motor de partida 2D ao vivo, mercado com leilões em tempo real, táticas e economia realista.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,97 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --club-banner: #14532d;
+  --club-primary: #14532d;
+  --club-secondary: #d4a017;
+  --club-contrast: #ffffff;
+  --club-accent: #14532d;
+  --surface-canvas: #F6F5F0;
+  --surface-card: #FFFFFF;
+  --surface-subtle: #EDEBE3;
+  --ink-primary: #111814;
+  --ink-secondary: #4B554F;
+  --ink-muted: #727C76;
+  --border-hairline: rgba(17, 24, 20, 0.09);
+  --pitch-green: #166534;
+  --gold-accent: #C5951A;
+}
+
+.dark {
+  --club-primary: #1f7a44;
+  --club-accent: #4ade80;
+  --surface-canvas: #0B100E;
+  --surface-card: #131B17;
+  --surface-subtle: #1B2621;
+  --ink-primary: #F3F5F4;
+  --ink-secondary: #B4C0B9;
+  --ink-muted: #808E86;
+  --border-hairline: rgba(243, 245, 244, 0.10);
+  --pitch-green: #22C55E;
+  --gold-accent: #EAB308;
+}
+
+@layer base {
+  html {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Barlow Condensed', system-ui, sans-serif;
+    letter-spacing: 0.01em;
+    text-wrap: balance;
+  }
+
+  .font-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Shimmer skeleton */
+@keyframes shimmerSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.4), transparent);
+  animation: shimmerSlide 1.4s infinite;
+}
+
+/* FIFA card metallic sheen */
+@keyframes cardSheen {
+  0% { transform: translateX(-140%) skewX(-22deg); }
+  100% { transform: translateX(240%) skewX(-22deg); }
+}
+
+.card-shine-sweep {
+  animation: cardSheen 3.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer::after,
+  .card-shine-sweep {
+    animation: none;
+  }
+}
