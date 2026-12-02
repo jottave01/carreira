@@ -1,7 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npm run build",
+  "buildCommand": "npm run build:online",
   "outputDirectory": "dist",
+  "build": {
+    "env": {
+      "VITE_ONLINE_MODE": "true",
+      "VITE_SUPABASE_URL": "https://qlitgonwzlaroqvhxjku.supabase.co",
+      "VITE_SUPABASE_ANON_KEY": "sb_publishable_zzs3ocPe42Fr2GqxhVPDbQ_10q2H7d7"
+    }
+  },
   "rewrites": [
     {
       "source": "/(.*)",

@@ -27,13 +27,27 @@ function readStaticMetaEnv(key: ClientEnvKey): string {
   }
 }
 
+function sanitizeEnvValue(key: ClientEnvKey, raw: string): string {
+  let val = raw.trim();
+  if (val.toLowerCase().startsWith(`${key.toLowerCase()}=`)) {
+    val = val.slice(key.length + 1).trim();
+  }
+  if (
+    (val.startsWith('"') && val.endsWith('"')) ||
+    (val.startsWith("'") && val.endsWith("'"))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 function readClientEnv(key: ClientEnvKey): string {
   const fromMeta = readStaticMetaEnv(key);
-  if (fromMeta) return fromMeta;
+  if (fromMeta) return sanitizeEnvValue(key, fromMeta);
   try {
     const procEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } })
       .process?.env;
-    return (procEnv?.[key] ?? '').trim();
+    return sanitizeEnvValue(key, procEnv?.[key] ?? '');
   } catch {
     return '';
   }
@@ -48,7 +62,20 @@ export function isSupabaseConfigured(): boolean {
 
 export function isOnlineMode(): boolean {
   const flag = readClientEnv('VITE_ONLINE_MODE').toLowerCase();
-  return (flag === 'true' || flag === '1') && isSupabaseConfigured();
+  if (flag === 'true' || flag === '1' || flag === 'yes' || flag === 'on') {
+    return isSupabaseConfigured();
+  }
+  if (flag === 'false' || flag === '0') {
+    return false;
+  }
+  try {
+    if (import.meta.env?.PROD === true && isSupabaseConfigured()) {
+      return true;
+    }
+  } catch {
+    // ignore outside Vite
+  }
+  return false;
 }
 
 export function resetSupabaseClientForTests(): void {
