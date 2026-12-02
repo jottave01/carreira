@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
-import { Copy, Check, Lock, Play, Send, Users } from 'lucide-react';
+import { ArrowLeft, Copy, Check, KeyRound, Lock, Play, Send, Users } from 'lucide-react';
 import { useCareer } from '../../store/CareerContext';
 import { ClubCrest } from '../ui/ClubCrest';
 import { formatBRL } from '../../design/tokens';
@@ -16,6 +16,8 @@ export const LobbyScreen: React.FC = () => {
     claimClub,
     sendChatMessage,
     startCareerFromLobby,
+    enterActiveCareerFromLobby,
+    exitCareerToMenu,
     pushToast,
   } = useCareer();
 
@@ -24,7 +26,17 @@ export const LobbyScreen: React.FC = () => {
   const [search, setSearch] = useState('');
   const [chatText, setChatText] = useState('');
   const [shakingClubId, setShakingClubId] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  const meParticipant = useMemo(
+    () => state.participants.find((p) => p.id === state.currentUserId) ?? null,
+    [state.participants, state.currentUserId]
+  );
+  const isAdmin = meParticipant?.isAdmin ?? true;
+  const careerStartedAlready =
+    state.rodadaAtual > 0 || state.adminLogs.some((l) => l.acao === 'Carreira iniciada');
+  const roomCode = state.config.roomCode ?? state.config.id;
 
   const clubAvgOverall = useMemo(() => {
     const map = new Map<string, number>();
@@ -67,6 +79,13 @@ export const LobbyScreen: React.FC = () => {
     setChatText('');
   };
 
+  const handleCopyCode = () => {
+    navigator.clipboard?.writeText(roomCode).catch(() => {});
+    setCopiedCode(true);
+    pushToast({ titulo: 'Código da sala copiado', mensagem: roomCode, tipo: 'sucesso' });
+    setTimeout(() => setCopiedCode(false), 1800);
+  };
+
   const handleCopy = () => {
     navigator.clipboard?.writeText(state.config.linkConvite).catch(() => {});
     setCopied(true);
@@ -79,37 +98,81 @@ export const LobbyScreen: React.FC = () => {
       <div className="max-w-7xl mx-auto space-y-5">
         {/* Top Lobby Header */}
         <div className="rounded-2xl bg-[var(--surface-card)] border border-[var(--border-hairline)] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-              Sala Multiplayer · Escolha de Clubes (quem clicar primeiro leva)
-            </p>
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                Sala Privada Multiplayer · Escolha de Clubes (quem clicar primeiro leva)
+              </p>
+              <span
+                data-testid="lobby-room-code-badge"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-400/20 border border-amber-500/40 text-amber-800 dark:text-amber-300 font-mono text-xs font-extrabold tracking-widest"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>CÓDIGO: {roomCode}</span>
+              </span>
+            </div>
             <h1 className="font-display text-3xl sm:text-4xl font-extrabold leading-tight mt-0.5">
               {state.config.nome}
             </h1>
             <p className="text-xs text-[var(--ink-muted)] mt-1">
-              Clubes não escolhidos serão comandados por Bots IA · Janela inicial de {state.config.janelaInicialHoras}h
+              Apenas amigos com o código entram na sala · Clubes livres viram CPU · Janela inicial de {state.config.janelaInicialHoras}h
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={handleCopy}
-              className="min-h-[44px] px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-canvas)] text-xs font-semibold inline-flex items-center gap-1.5"
+              onClick={() => void exitCareerToMenu()}
+              className="min-h-[44px] px-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-canvas)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-              <span>{copied ? 'Link Copiado' : 'Copiar Convite'}</span>
+              <ArrowLeft className="w-4 h-4" />
+              <span>Voltar ao Menu</span>
             </button>
 
             <button
               type="button"
-              onClick={startCareerFromLobby}
-              disabled={!userClub}
-              className="min-h-[46px] px-6 rounded-xl bg-[var(--club-primary)] text-[var(--club-contrast)] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-45 shadow-md transition-transform active:scale-[0.98]"
+              onClick={handleCopyCode}
+              className="min-h-[44px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#111814] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Play className="w-4 h-4 fill-current" />
-              <span>Iniciar Carreira (Admin)</span>
+              {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+              <span>{copiedCode ? 'Código Copiado' : 'Copiar Código'}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="min-h-[44px] px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-canvas)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+              <span>{copied ? 'Link Copiado' : 'Copiar Link'}</span>
+            </button>
+
+            {isAdmin ? (
+              <button
+                type="button"
+                onClick={startCareerFromLobby}
+                disabled={!userClub}
+                className="min-h-[46px] px-6 rounded-xl bg-[var(--club-primary)] text-[var(--club-contrast)] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-45 shadow-md transition-transform active:scale-[0.98] cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Iniciar Carreira (Admin)</span>
+              </button>
+            ) : careerStartedAlready ? (
+              <button
+                type="button"
+                onClick={enterActiveCareerFromLobby}
+                disabled={!userClub}
+                className="min-h-[46px] px-6 rounded-xl bg-[var(--club-primary)] text-[var(--club-contrast)] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-45 shadow-md transition-transform active:scale-[0.98] cursor-pointer"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Entrar no Campeonato</span>
+              </button>
+            ) : (
+              <span className="min-h-[44px] px-4 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--ink-secondary)] inline-flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Aguardando o Admin iniciar...</span>
+              </span>
+            )}
           </div>
         </div>
 

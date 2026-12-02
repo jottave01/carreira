@@ -1,5 +1,7 @@
 import { getSupabaseClient } from '../services/supabaseClient';
+import { dehydrateCareerForStorage } from '../services/careerPersistence';
 import type {
+  CareerState,
   ChatMessage,
   ClubTactics,
   IncomingTransferOffer,
@@ -384,6 +386,153 @@ export async function startCareerPhaseOnline(
   );
   if (error || !data) {
     throw new Error(error?.message ?? 'Falha ao iniciar carreira no servidor.');
+  }
+  return data;
+}
+
+export function extractRoomCode(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/(?:^|[?&])sala=([^&#\s]+)/i);
+  const extracted = match?.[1] ? decodeURIComponent(match[1]).trim() : trimmed;
+  if (/^br26_/i.test(extracted)) {
+    return extracted;
+  }
+  const alnum = extracted.replace(/[^A-Za-z0-9]/g, '');
+  if (/^[A-Za-z0-9]{4,10}$/.test(alnum)) {
+    return alnum.toUpperCase();
+  }
+  return extracted;
+}
+
+export async function createCareerOnline(
+  state: CareerState,
+  displayName: string,
+  caller?: OnlineRpcCaller
+): Promise<{ ok: boolean; careerId: string; roomCode: string; seq: number }> {
+  const client = caller ?? getDefaultRpcCaller();
+  const compactSnapshot = dehydrateCareerForStorage(state);
+  const compactClubs = state.clubs.map((c) => ({
+    id: c.id,
+    slug: c.slug,
+    nomeCurto: c.nomeCurto,
+    caixa: c.caixa,
+    caixaReservado: c.caixaReservado,
+    tatica: c.tatica,
+    infra: c.infra,
+    confiancaDiretoria: c.confiancaDiretoria,
+  }));
+  const compactFixtures = state.fixtures
+    .filter((f) => f.rodada >= 1 && f.rodada <= 38)
+    .map((f) => ({
+      id: f.id,
+      rodada: f.rodada,
+      homeClubId: f.homeClubId,
+      awayClubId: f.awayClubId,
+      scheduledAt: f.scheduledAt,
+      seed: f.seed,
+    }));
+
+  const round1Times = compactFixtures
+    .filter((f) => f.rodada === 1 && Number.isFinite(f.scheduledAt) && f.scheduledAt > 0)
+    .map((f) => f.scheduledAt);
+  const nextRoundAt =
+    round1Times.length > 0 ? new Date(Math.min(...round1Times)).toISOString() : null;
+
+  const { data, error } = await client.rpc<{
+    ok: boolean;
+    careerId: string;
+    roomCode: string;
+    seq: number;
+  }>('rpc_create_career', {
+    p_career_id: state.config.id,
+    p_room_code: state.config.roomCode ?? '',
+    p_name: state.config.nome,
+    p_display_name: displayName,
+    p_config_json: state.config,
+    p_state_snapshot_json: compactSnapshot,
+    p_clubs_json: compactClubs,
+    p_fixtures_json: compactFixtures,
+    p_clock_now_ms: state.clockNowMs,
+    p_next_round_at: nextRoundAt,
+  });
+
+  if (error || !data) {
+    throw new Error(error?.message ?? 'Falha ao criar sala no servidor.');
+  }
+  return data;
+}
+
+export async function joinCareerByCodeOnline(
+  codeInput: string,
+  displayName: string,
+  caller?: OnlineRpcCaller
+): Promise<{
+  ok: boolean;
+  alreadyMember: boolean;
+  careerId: string;
+  roomCode: string;
+  name: string;
+  phase: 'entry' | 'wizard' | 'lobby' | 'active';
+  seq?: number;
+}> {
+  const code = extractRoomCode(codeInput);
+  if (!code) {
+    throw new Error('Informe o código da sala.');
+  }
+  const client = caller ?? getDefaultRpcCaller();
+  const { data, error } = await client.rpc<{
+    ok: boolean;
+    alreadyMember: boolean;
+    careerId: string;
+    roomCode: string;
+    name: string;
+    phase: 'entry' | 'wizard' | 'lobby' | 'active';
+    seq?: number;
+  }>('rpc_join_career_by_code', {
+    p_code: code,
+    p_display_name: displayName,
+  });
+
+  if (error || !data) {
+    throw new Error(error?.message ?? 'Sala não encontrada. Confira o código informado.');
+  }
+  return data;
+}
+
+export async function claimClubOnline(
+  careerId: string,
+  clubId: string,
+  displayName: string,
+  caller?: OnlineRpcCaller
+): Promise<{ ok: boolean; clubId: string; ownerName: string; seq: number }> {
+  const client = caller ?? getDefaultRpcCaller();
+  const { data, error } = await client.rpc<{
+    ok: boolean;
+    clubId: string;
+    ownerName: string;
+    seq: number;
+  }>('rpc_claim_club', {
+    p_career_id: careerId,
+    p_club_id: clubId,
+    p_display_name: displayName,
+  });
+  if (error || !data) {
+    throw new Error(error?.message ?? 'Não foi possível escolher este clube.');
+  }
+  return data;
+}
+
+export async function deleteCareerOnline(
+  careerId: string,
+  caller?: OnlineRpcCaller
+): Promise<{ ok: boolean }> {
+  const client = caller ?? getDefaultRpcCaller();
+  const { data, error } = await client.rpc<{ ok: boolean }>('rpc_delete_career', {
+    p_career_id: careerId,
+  });
+  if (error || !data) {
+    throw new Error(error?.message ?? 'Não foi possível excluir a carreira no servidor.');
   }
   return data;
 }

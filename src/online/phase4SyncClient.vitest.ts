@@ -392,7 +392,7 @@ describe('Phase 4 — Sync Client, IndexedDB Cache, Gap Fill, Auto-Heal & Extern
     expect(contextSource).toContain("if (state.phase !== 'active' || isOnlineMode()) return;");
     expect(contextSource).toContain('livePlaybackStore');
     expect(contextSource).not.toContain('useState<LivePlaybackState>');
-    expect(contextSource).toContain('if (!onlineMode)');
+    expect(contextSource).not.toContain('peerTemplates');
 
     const liveMatchSource = readFileSync(
       resolve(ROOT, 'src', 'components', 'screens', 'LiveMatchScreen.tsx'),

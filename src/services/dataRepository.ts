@@ -1,6 +1,9 @@
-import { CareerState, ClubTactics } from '../types/domain';
+import { CareerState, ClubTactics, LobbyParticipant } from '../types/domain';
+import { createInitialClubs } from '../data/clubs2026';
+import { getStoredAuthSession } from './authService';
 import { getSupabaseClient, isOnlineMode } from './supabaseClient';
 import { createMeteredFetch } from '../online/usageMeter';
+import { deleteCareerOnline } from '../online/onlineActions';
 
 const meteredFetch = createMeteredFetch();
 import {
@@ -19,6 +22,9 @@ import {
  */
 export interface SavedCareerSummary {
   id: string;
+  roomCode?: string;
+  phase?: CareerState['phase'];
+  isAdmin?: boolean;
   nome: string;
   temporada: number;
   rodada: number;
@@ -106,8 +112,12 @@ function writeLocalCareerEnvelope(state: CareerState, compact: PersistedCareerEn
   const id = state.config.id;
   const serialized = JSON.stringify(compact);
   const userClub = state.clubs.find((c) => c.ownerId === state.currentUserId);
+  const currentParticipant = state.participants.find((p) => p.id === state.currentUserId);
   const summary: SavedCareerSummary = {
     id,
+    roomCode: state.config.roomCode,
+    phase: state.phase,
+    isAdmin: currentParticipant ? currentParticipant.isAdmin : true,
     nome: state.config.nome,
     temporada: state.temporadaAtual,
     rodada: state.rodadaAtual,
@@ -475,65 +485,223 @@ export class LocalStorageDataRepository implements IDataRepository {
  * Activated automatically once VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY are configured via Antigravity MCP.
  * Enforces monotonic anti-rollback saves and strict per-career isolation for clubs, players, and transfers.
  */
+export function clearUnscopedLocalCareerCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(ACTIVE_KEY);
+    localStorage.removeItem(INDEX_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export class SupabaseDataRepository implements IDataRepository {
   readonly adapterName = 'SupabaseDataRepository (Postgres + RLS + RPC)';
   private fallback = new LocalStorageDataRepository();
 
   loadCareerSync(careerId?: string): CareerState | null {
+    if (isOnlineMode() && !careerId) return null;
     return this.fallback.loadCareerSync(careerId);
   }
 
   async loadCareer(careerId?: string): Promise<CareerState | null> {
     const sb = getSupabaseClient();
-    const targetId =
-      careerId || (typeof window !== 'undefined' ? localStorage.getItem(ACTIVE_KEY) : null) || undefined;
-    const localState = targetId ? this.fallback.loadCareerSync(targetId) : null;
+    const online = isOnlineMode();
+    const targetId = online
+      ? careerId || undefined
+      : careerId || (typeof window !== 'undefined' ? localStorage.getItem(ACTIVE_KEY) : null) || undefined;
 
-    if (!sb || !targetId) {
-      return isOnlineMode() ? localState : this.fallback.loadCareer(targetId);
+    if (!targetId) {
+      return null;
+    }
+
+    const localState = this.fallback.loadCareerSync(targetId);
+
+    if (!sb) {
+      return online ? null : this.fallback.loadCareer(targetId);
     }
 
     let remoteState: CareerState | null = null;
-    try {
-      // Phase 1: Lightweight metadata pre-check (~110 B) avoids re-downloading the full snapshot when local cache is fresh
-      if (localState) {
-        const { data: meta, error: metaErr } = await sb
-          .from('careers')
-          .select('current_season, current_round, state_revision, last_reset_at')
-          .eq('id', targetId)
-          .maybeSingle();
+    interface LiveMetaRow {
+      phase?: string;
+      room_code?: string | null;
+      current_season?: number;
+      current_round?: number;
+      state_revision?: number;
+      last_reset_at?: string | null;
+      config_json?: Record<string, unknown>;
+    }
+    interface LiveParticipantRow {
+      user_id: string;
+      display_name: string;
+      avatar_color: string;
+      is_admin: boolean;
+      club_id: string | null;
+      joined_at: string;
+    }
+    interface LiveClubRow {
+      id: string;
+      owner_user_id: string | null;
+      owner_name: string | null;
+      budget_brl: number;
+      reserved_brl: number;
+      tactics_json: ClubTactics | null;
+    }
+    let liveMeta: LiveMetaRow | null = null;
+    let participantRows: LiveParticipantRow[] | null = null;
+    let clubRows: LiveClubRow[] | null = null;
+    let authUserInfo: { userId: string; displayName: string } | null = null;
 
-        if (!metaErr && meta && isLocalCacheAtLeastAsFresh(localState, meta)) {
-          return localState;
+    try {
+      // Fast-path: when active career is cached for the SAME authenticated user, 1 tiny metadata query avoids extra traffic
+      if (localState && localState.phase === 'active') {
+        const storedSession = getStoredAuthSession();
+        if (!storedSession || localState.currentUserId === storedSession.userId) {
+          const { data: fastMeta, error: fastErr } = await sb
+            .from('careers')
+            .select('current_season, current_round, state_revision, last_reset_at')
+            .eq('id', targetId)
+            .maybeSingle();
+
+          if (!fastErr && fastMeta && isLocalCacheAtLeastAsFresh(localState, fastMeta)) {
+            return localState;
+          }
         }
       }
 
-      const { data, error } = await sb
-        .from('careers')
-        .select('state_snapshot_json, state_revision')
-        .eq('id', targetId)
-        .maybeSingle();
+      const { data: userData } = await sb.auth.getUser();
+      const authUser = userData.user;
+      if (authUser) {
+        const metaNick =
+          typeof authUser.user_metadata?.nickname === 'string' && authUser.user_metadata.nickname.trim()
+            ? authUser.user_metadata.nickname.trim()
+            : authUser.email?.split('@')[0] || 'Técnico';
+        authUserInfo = { userId: authUser.id, displayName: metaNick };
+      }
 
-      if (!error && data?.state_snapshot_json) {
-        const hydrated = rehydrateCareerFromStorage(data.state_snapshot_json as PersistedCareerEnvelope);
-        hydrated.stateRevision = Math.max(
-          hydrated.stateRevision ?? 1,
-          Number(data.state_revision ?? 1)
-        );
-        remoteState = reconcileCareerIntegrity(hydrated);
+      const [metaRes, partsRes, clubsRes] = await Promise.all([
+        sb
+          .from('careers')
+          .select('phase, room_code, current_season, current_round, state_revision, last_reset_at, config_json')
+          .eq('id', targetId)
+          .maybeSingle(),
+        sb
+          .from('career_participants')
+          .select('user_id, display_name, avatar_color, is_admin, club_id, joined_at')
+          .eq('career_id', targetId)
+          .order('joined_at', { ascending: true }),
+        sb
+          .from('clubs')
+          .select('id, owner_user_id, owner_name, budget_brl, reserved_brl, tactics_json')
+          .eq('career_id', targetId),
+      ]);
+
+      if (!metaRes.error && metaRes.data) {
+        liveMeta = metaRes.data as LiveMetaRow;
+      }
+      if (!partsRes.error && Array.isArray(partsRes.data)) {
+        participantRows = partsRes.data as LiveParticipantRow[];
+      }
+      if (!clubsRes.error && Array.isArray(clubsRes.data)) {
+        clubRows = clubsRes.data as LiveClubRow[];
+      }
+
+      const needRemoteSnapshot = !localState || !liveMeta || !isLocalCacheAtLeastAsFresh(localState, liveMeta);
+      if (needRemoteSnapshot) {
+        const { data, error } = await sb
+          .from('careers')
+          .select('state_snapshot_json, state_revision')
+          .eq('id', targetId)
+          .maybeSingle();
+
+        if (!error && data?.state_snapshot_json) {
+          const hydrated = rehydrateCareerFromStorage(data.state_snapshot_json as PersistedCareerEnvelope);
+          hydrated.stateRevision = Math.max(
+            hydrated.stateRevision ?? 1,
+            Number(data.state_revision ?? 1)
+          );
+          remoteState = reconcileCareerIntegrity(hydrated);
+        }
       }
     } catch {
       // Fallback safely to local cache
     }
 
-    const winner = chooseFresherCareerState(localState, remoteState);
-    if (winner) {
-      if (typeof window !== 'undefined') {
-        writeLocalCareerEnvelope(winner, dehydrateCareerForStorage(winner));
-      }
-      return winner;
+    const baseWinner = chooseFresherCareerState(localState, remoteState);
+    if (!baseWinner) {
+      return online ? null : this.fallback.loadCareer(targetId);
     }
-    return isOnlineMode() ? null : this.fallback.loadCareer(targetId);
+
+    let finalState = baseWinner;
+
+    if (liveMeta) {
+      const nextPhase =
+        liveMeta.phase === 'lobby' || liveMeta.phase === 'active'
+          ? liveMeta.phase
+          : finalState.phase;
+      const roomCode = liveMeta.room_code || finalState.config.roomCode || undefined;
+      const linkConvite = roomCode
+        ? `${typeof window !== 'undefined' ? window.location.origin : 'https://brasileirao2026.app'}/?sala=${roomCode}`
+        : finalState.config.linkConvite;
+      finalState = {
+        ...finalState,
+        phase: nextPhase,
+        config: {
+          ...finalState.config,
+          ...(roomCode ? { roomCode, linkConvite } : {}),
+        },
+      };
+    }
+
+    if (participantRows && participantRows.length > 0) {
+      const myUserId = authUserInfo?.userId ?? finalState.currentUserId;
+      const participants: LobbyParticipant[] = participantRows.map((row) => ({
+        id: row.user_id,
+        nome: row.display_name || 'Técnico',
+        avatarCor: row.avatar_color || '#166534',
+        iniciais: (row.display_name || 'TE').slice(0, 2).toUpperCase(),
+        isAdmin: Boolean(row.is_admin),
+        isOnline: row.user_id === myUserId,
+        clubeId: row.club_id ?? null,
+        joinedAt: row.joined_at ? Date.parse(row.joined_at) : Date.now(),
+      }));
+      finalState = { ...finalState, participants };
+    }
+
+    if (clubRows && clubRows.length > 0) {
+      const byClubId = new Map(clubRows.map((r) => [r.id, r]));
+      finalState = {
+        ...finalState,
+        clubs: finalState.clubs.map((c) => {
+          const row = byClubId.get(c.id);
+          if (!row) return c;
+          return {
+            ...c,
+            ownerId: row.owner_user_id ?? null,
+            ownerName: row.owner_name ?? null,
+            caixa: typeof row.budget_brl === 'number' ? row.budget_brl : c.caixa,
+            caixaReservado: typeof row.reserved_brl === 'number' ? row.reserved_brl : c.caixaReservado,
+            tatica: row.tactics_json ?? c.tatica,
+          };
+        }),
+      };
+    }
+
+    if (authUserInfo) {
+      const me = finalState.participants.find((p) => p.id === authUserInfo!.userId);
+      finalState = {
+        ...finalState,
+        currentUserId: authUserInfo.userId,
+        currentUserName: me?.nome || authUserInfo.displayName,
+      };
+    }
+
+    finalState = reconcileCareerIntegrity(finalState);
+
+    if (typeof window !== 'undefined') {
+      writeLocalCareerEnvelope(finalState, dehydrateCareerForStorage(finalState));
+    }
+    return finalState;
   }
 
   saveCareerSync(state: CareerState): void {
@@ -603,7 +771,73 @@ export class SupabaseDataRepository implements IDataRepository {
 
   async listSavedCareers(): Promise<SavedCareerSummary[]> {
     const sb = getSupabaseClient();
-    const localList = isOnlineMode() ? readLocalIndex() : await this.fallback.listSavedCareers();
+    if (isOnlineMode()) {
+      if (!sb) return [];
+      try {
+        const { data: userData } = await sb.auth.getUser();
+        const uid = userData.user?.id;
+        if (!uid) return [];
+
+        const [{ data, error }, { data: myParts }] = await Promise.all([
+          sb
+            .from('careers')
+            .select('id, room_code, name, phase, current_season, current_round, config_json, updated_at, created_by')
+            .order('updated_at', { ascending: false })
+            .limit(20),
+          sb
+            .from('career_participants')
+            .select('career_id, club_id, is_admin')
+            .eq('user_id', uid),
+        ]);
+
+        if (error || !Array.isArray(data)) return [];
+
+        const clubLookup = new Map(createInitialClubs().map((c) => [c.id, c]));
+        const partByCareer = new Map(
+          (Array.isArray(myParts) ? myParts : []).map((p) => [
+            String(p.career_id),
+            {
+              clubId: typeof p.club_id === 'string' ? p.club_id : null,
+              isAdmin: Boolean(p.is_admin),
+            },
+          ])
+        );
+
+        return data.map((row) => {
+          const cfg = (row.config_json ?? {}) as Record<string, unknown>;
+          const part = partByCareer.get(String(row.id));
+          const club = part?.clubId ? clubLookup.get(part.clubId) : undefined;
+          return {
+            id: String(row.id),
+            roomCode:
+              typeof row.room_code === 'string' && row.room_code
+                ? row.room_code
+                : typeof cfg.roomCode === 'string'
+                  ? cfg.roomCode
+                  : undefined,
+            phase:
+              row.phase === 'lobby' || row.phase === 'active'
+                ? (row.phase as CareerState['phase'])
+                : 'lobby',
+            isAdmin: part ? part.isAdmin : row.created_by === uid,
+            nome: String(row.name),
+            temporada: Number(row.current_season ?? 2026),
+            rodada: Number(row.current_round ?? 0),
+            clubName: club?.nomeCurto ?? 'Sem clube',
+            clubSlug: club?.slug ?? '',
+            preset: typeof cfg.preset === 'string' ? cfg.preset : undefined,
+            numHumanos: typeof cfg.numHumanos === 'number' ? cfg.numHumanos : undefined,
+            horarioRodada1: typeof cfg.horarioRodada1 === 'string' ? cfg.horarioRodada1 : undefined,
+            horarioRodada2: typeof cfg.horarioRodada2 === 'string' ? cfg.horarioRodada2 : undefined,
+            updatedAt: row.updated_at ? Date.parse(String(row.updated_at)) : Date.now(),
+          };
+        });
+      } catch {
+        return [];
+      }
+    }
+
+    const localList = await this.fallback.listSavedCareers();
     if (!sb) return localList;
     try {
       const { data, error } = await sb
@@ -636,14 +870,18 @@ export class SupabaseDataRepository implements IDataRepository {
 
   async deleteCareer(careerId: string): Promise<void> {
     if (isOnlineMode()) {
+      await deleteCareerOnline(careerId);
       if (typeof window !== 'undefined') {
         localStorage.removeItem(`${STATE_PREFIX}${careerId}`);
         const list = readLocalIndex().filter((c) => c.id !== careerId);
         localStorage.setItem(INDEX_KEY, JSON.stringify(list));
+        if (localStorage.getItem(ACTIVE_KEY) === careerId) {
+          localStorage.removeItem(ACTIVE_KEY);
+        }
       }
-    } else {
-      await this.fallback.deleteCareer(careerId);
+      return;
     }
+    await this.fallback.deleteCareer(careerId);
     const sb = getSupabaseClient();
     if (!sb) return;
     try {

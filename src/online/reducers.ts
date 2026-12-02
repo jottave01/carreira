@@ -447,17 +447,98 @@ export function applyCareerEvent(
       };
     }
 
+    case 'room_created': {
+      return { state, applied: true };
+    }
+
+    case 'participant_joined': {
+      const userId = String(d.userId ?? '');
+      const displayName = String(d.displayName ?? 'Técnico');
+      const avatarColor = String(d.avatarColor ?? '#1D4ED8');
+      const isAdmin = Boolean(d.isAdmin);
+      const joinedAt = Number(d.joinedAt ?? event.ts ?? state.clockNowMs);
+      if (!userId) return { state, applied: false };
+
+      const exists = state.participants.some((p) => p.id === userId);
+      const participants = exists
+        ? state.participants.map((p) =>
+            p.id === userId
+              ? { ...p, nome: displayName, avatarCor: avatarColor, isOnline: true }
+              : p
+          )
+        : [
+            ...state.participants,
+            {
+              id: userId,
+              nome: displayName,
+              avatarCor: avatarColor,
+              iniciais: displayName.slice(0, 2).toUpperCase(),
+              isAdmin,
+              isOnline: true,
+              clubeId: null,
+              joinedAt,
+            },
+          ];
+
+      const joinMsgId = `chat_join_${userId}`;
+      const hasJoinMsg = state.chat.some((m) => m.id === joinMsgId);
+      const chat: ChatMessage[] = hasJoinMsg
+        ? state.chat
+        : [
+            ...state.chat,
+            {
+              id: joinMsgId,
+              senderId: 'system',
+              senderName: 'Sala',
+              senderColor: avatarColor,
+              texto: `${displayName} entrou na sala!`,
+              timestamp: joinedAt,
+              tipo: 'system' as const,
+            },
+          ].slice(-120);
+
+      return {
+        state: {
+          ...state,
+          participants,
+          chat,
+          stateRevision: (state.stateRevision ?? 1) + 1,
+        },
+        applied: true,
+      };
+    }
+
     case 'club_assigned': {
       const userId = String(d.userId ?? '');
       const clubId = String(d.clubId ?? '');
       const ownerName = String(d.ownerName ?? 'Técnico');
       if (!userId || !clubId) return { state, applied: false };
 
-      const participants = state.participants.map((p) =>
-        p.id === userId ? { ...p, clubeId: clubId, nome: ownerName } : p
-      );
+      const hasParticipant = state.participants.some((p) => p.id === userId);
+      const participants = hasParticipant
+        ? state.participants.map((p) =>
+            p.id === userId ? { ...p, clubeId: clubId, nome: ownerName } : p
+          )
+        : [
+            ...state.participants,
+            {
+              id: userId,
+              nome: ownerName,
+              avatarCor: '#1D4ED8',
+              iniciais: ownerName.slice(0, 2).toUpperCase(),
+              isAdmin: false,
+              isOnline: true,
+              clubeId: clubId,
+              joinedAt: Number(event.ts ?? state.clockNowMs),
+            },
+          ];
+
+      let claimedClubName = clubId;
+      let claimedClubColor = '#166534';
       const clubs = state.clubs.map((c) => {
         if (c.id === clubId) {
+          claimedClubName = c.nomeCurto;
+          claimedClubColor = c.corPrimaria;
           return { ...c, ownerId: userId, ownerName };
         }
         if (c.ownerId === userId) {
@@ -465,11 +546,30 @@ export function applyCareerEvent(
         }
         return c;
       });
+
+      const claimMsgId = `chat_claim_${event.seq}`;
+      const chat: ChatMessage[] =
+        state.phase === 'lobby' && !state.chat.some((m) => m.id === claimMsgId)
+          ? [
+              ...state.chat,
+              {
+                id: claimMsgId,
+                senderId: 'system',
+                senderName: 'Sala',
+                senderColor: claimedClubColor,
+                texto: `${ownerName} assumiu o comando do ${claimedClubName}!`,
+                timestamp: Number(event.ts ?? state.clockNowMs),
+                tipo: 'system' as const,
+              },
+            ].slice(-120)
+          : state.chat;
+
       return {
         state: {
           ...state,
           participants,
           clubs,
+          chat,
           stateRevision: (state.stateRevision ?? 1) + 1,
         },
         applied: true,

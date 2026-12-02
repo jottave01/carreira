@@ -234,4 +234,12 @@ export async function signOutAuthSession(): Promise<void> {
     }
   }
   persistAuthSession(null);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem('br26_active_career_id_v3');
+      window.localStorage.removeItem('br26_careers_index_v3');
+    } catch {
+      // ignore storage errors
+    }
+  }
 }

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ArrowLeft, ArrowRight, Check, Copy, Link2, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Link2, ShieldCheck } from 'lucide-react';
 import { CareerConfig, DifficultyPreset, TransferDifficulty } from '../../types/domain';
 import { createDefaultConfig, useCareer } from '../../store/CareerContext';
 import { getBotDifficultyProfile } from '../../services/aiTacticsService';
@@ -52,11 +52,17 @@ const PRESET_VALUES: Record<
 const STEP_LABELS = ['Geral', 'Calendário', 'Janelas', 'Dificuldade', 'Economia', 'Revisão'];
 
 export const CareerWizard: React.FC = () => {
-  const { createCareerFromWizard, goToEntry, pushToast } = useCareer();
+  const { state, createCareerFromWizard, goToEntry, pushToast } = useCareer();
   const [step, setStep] = useState(0);
-  const [userName, setUserName] = useState('Técnico Admin');
+  const [userName, setUserName] = useState(() =>
+    state.currentUserName && state.currentUserName !== 'Técnico Admin'
+      ? state.currentUserName
+      : 'Técnico Admin'
+  );
   const [config, setConfig] = useState<CareerConfig>(() => createDefaultConfig());
+  const [copiedCode, setCopiedCode] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [creating, setCreating] = useState(false);
 
   const update = <K extends keyof CareerConfig>(key: K, val: CareerConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: val }));
@@ -66,6 +72,14 @@ export const CareerWizard: React.FC = () => {
     setConfig((prev) => ({ ...prev, preset, ...PRESET_VALUES[preset] }));
   };
 
+  const handleCopyCode = () => {
+    const code = config.roomCode ?? config.id;
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedCode(true);
+    pushToast({ titulo: 'Código da sala copiado!', mensagem: code, tipo: 'sucesso' });
+    setTimeout(() => setCopiedCode(false), 2000);
+  };
+
   const handleCopyLink = () => {
     navigator.clipboard?.writeText(config.linkConvite).catch(() => {});
     setCopied(true);
@@ -73,12 +87,17 @@ export const CareerWizard: React.FC = () => {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleCreate = () => {
+  const handleCreate = async () => {
     if (!config.nome.trim() || !userName.trim()) {
       pushToast({ titulo: 'Campos obrigatórios', mensagem: 'Informe o nome da carreira e o seu nome de técnico.', tipo: 'alerta' });
       return;
     }
-    createCareerFromWizard(config, userName.trim());
+    setCreating(true);
+    try {
+      await createCareerFromWizard(config, userName.trim());
+    } finally {
+      setCreating(false);
+    }
   };
 
   return (
@@ -164,7 +183,7 @@ export const CareerWizard: React.FC = () => {
                     </label>
                     <label className="block space-y-1.5">
                       <span className="text-xs font-semibold text-[var(--ink-secondary)]">
-                        Nº de Técnicos Humanos: <strong className="font-tabular">{config.numHumanos}</strong> (demais viram bots)
+                        Vagas para Amigos na Sala: <strong className="font-tabular">{config.numHumanos}</strong>
                       </span>
                       <input
                         type="range"
@@ -189,7 +208,7 @@ export const CareerWizard: React.FC = () => {
                     </label>
                   </div>
                   <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                    Carreira sem limite de temporadas: avance livremente ano após ano com acesso, rebaixamento e categorias de base.
+                    Apenas quem receber o código da sala pode entrar como técnico. Os demais clubes da Série A são controlados pela CPU no campeonato. Carreira sem limite de temporadas.
                   </p>
                 </>
               )}
@@ -545,24 +564,46 @@ export const CareerWizard: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Generated Invite Link */}
-                  <div className="p-4 rounded-xl bg-emerald-950/5 dark:bg-emerald-500/10 border border-emerald-700/20 space-y-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-                      <Link2 className="w-4 h-4" />
-                      <span>Link de Convite da Sala</span>
+                  {/* Generated Room Code + Invite Link */}
+                  <div className="p-4 rounded-xl bg-emerald-950/5 dark:bg-emerald-500/10 border border-emerald-700/20 space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                        <KeyRound className="w-4 h-4" />
+                        <span>Código da Sala (envie para seus amigos)</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <code className="flex-1 text-lg font-mono font-extrabold tracking-[0.2em] bg-[var(--surface-card)] px-3.5 py-2.5 rounded-lg border border-[var(--border-hairline)]">
+                          {config.roomCode ?? config.id}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={handleCopyCode}
+                          className="min-h-[44px] px-3.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-[#111814] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                          <span>{copiedCode ? 'Código Copiado' : 'Copiar Código'}</span>
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <code className="flex-1 text-xs font-tabular bg-[var(--surface-card)] px-3 py-2.5 rounded-lg border border-[var(--border-hairline)] truncate">
-                        {config.linkConvite}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={handleCopyLink}
-                        className="min-h-[42px] px-3.5 rounded-lg bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                      >
-                        {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                        <span>{copied ? 'Copiado' : 'Copiar'}</span>
-                      </button>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                        <Link2 className="w-4 h-4" />
+                        <span>Link de Convite Direto</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <code className="flex-1 text-xs font-tabular bg-[var(--surface-card)] px-3 py-2.5 rounded-lg border border-[var(--border-hairline)] truncate">
+                          {config.linkConvite}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={handleCopyLink}
+                          className="min-h-[42px] px-3.5 rounded-lg bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                          <span>{copied ? 'Copiado' : 'Copiar Link'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </>
@@ -574,7 +615,7 @@ export const CareerWizard: React.FC = () => {
           <div className="mt-7 pt-5 border-t border-[var(--border-hairline)] flex items-center justify-between gap-3">
             <button
               type="button"
-              disabled={step === 0}
+              disabled={step === 0 || creating}
               onClick={() => setStep((s) => Math.max(0, s - 1))}
               className="min-h-[46px] px-4 rounded-xl border border-[var(--border-hairline)] text-sm font-semibold disabled:opacity-35 inline-flex items-center gap-1.5"
             >
@@ -594,11 +635,12 @@ export const CareerWizard: React.FC = () => {
             ) : (
               <button
                 type="button"
-                onClick={handleCreate}
-                className="min-h-[48px] px-7 rounded-xl bg-emerald-800 hover:bg-emerald-700 text-white text-sm font-bold inline-flex items-center gap-2 shadow-md"
+                disabled={creating}
+                onClick={() => void handleCreate()}
+                className="min-h-[48px] px-7 rounded-xl bg-emerald-800 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2 shadow-md cursor-pointer"
               >
                 <Check className="w-4 h-4" />
-                <span>Criar Sala e Escolher Clubes</span>
+                <span>{creating ? 'Criando Sala...' : 'Criar Sala e Escolher Clubes'}</span>
               </button>
             )}
           </div>

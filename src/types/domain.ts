@@ -240,6 +240,7 @@ export interface CareerConfig {
   multiplicadorTv: number;
   multiplicadorPatrocinio: number;
   criadoEm: number;
+  roomCode?: string;
   linkConvite: string;
 }
 

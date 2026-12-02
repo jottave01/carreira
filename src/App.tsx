@@ -30,6 +30,7 @@ import {
   restoreAuthSession,
   signOutAuthSession,
 } from './services/authService';
+import { isOnlineMode } from './services/supabaseClient';
 
 function isMotionLabPath(): boolean {
   if (typeof window === 'undefined') return false;
@@ -37,8 +38,13 @@ function isMotionLabPath(): boolean {
 }
 
 function hasAutostartQuery(): boolean {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined' || isOnlineMode()) return false;
   return Boolean(new URLSearchParams(window.location.search).get('autostart'));
+}
+
+function getInitialRoomCodeFromQuery(): string {
+  if (typeof window === 'undefined') return '';
+  return (new URLSearchParams(window.location.search).get('sala') ?? '').trim();
 }
 
 const CareerRouter: React.FC<{
@@ -46,22 +52,30 @@ const CareerRouter: React.FC<{
   authSession: AuthSession | null;
   onAuthenticated: (session: AuthSession) => void;
   onSignOut: () => void;
-}> = ({ onOpenMotionLab, authSession, onAuthenticated, onSignOut }) => {
+  initialRoomCode: string;
+  onConsumeInitialRoomCode: () => void;
+}> = ({
+  onOpenMotionLab,
+  authSession,
+  onAuthenticated,
+  onSignOut,
+  initialRoomCode,
+  onConsumeInitialRoomCode,
+}) => {
   const { state, activeTab, tabDirection, quickStartDemo } = useCareer();
 
-  // Support ?autostart=1 (or ?autostart=palmeiras) ONLY once on initial mount
+  // Support ?autostart=1 (or ?autostart=palmeiras) ONLY once on initial mount in non-online dev mode
   const autostartHandledRef = useRef(false);
   useEffect(() => {
     if (typeof window === 'undefined' || autostartHandledRef.current) return;
     autostartHandledRef.current = true;
     const params = new URLSearchParams(window.location.search);
     const autostart = params.get('autostart');
-    if (autostart) {
+    if (autostart && !isOnlineMode()) {
       if (state.phase === 'entry') {
         const clubId = autostart === '1' || autostart === 'true' ? 'flamengo' : autostart;
         quickStartDemo(clubId);
       }
-      // Always clean query param so exiting a career or refreshing never re-triggers autostart
       const cleanUrl = window.location.pathname;
       window.history.replaceState({}, '', cleanUrl);
     }
@@ -76,7 +90,10 @@ const CareerRouter: React.FC<{
         <EntryScreen
           onOpenMotionLab={onOpenMotionLab}
           authEmail={authSession?.email}
+          authNickname={authSession?.nickname}
           onSignOut={authSession ? onSignOut : undefined}
+          initialRoomCode={initialRoomCode}
+          onConsumeInitialRoomCode={onConsumeInitialRoomCode}
         />
       );
     }
@@ -127,6 +144,7 @@ const CareerRouter: React.FC<{
 export default function App() {
   const [showMotionLab, setShowMotionLab] = useState<boolean>(() => isMotionLabPath());
   const [authSession, setAuthSession] = useState<AuthSession | null>(() => getStoredAuthSession());
+  const [pendingRoomCode, setPendingRoomCode] = useState<string>(() => getInitialRoomCodeFromQuery());
 
   useEffect(() => {
     let active = true;
@@ -151,6 +169,13 @@ export default function App() {
     setAuthSession(null);
   }, []);
 
+  const handleConsumeInitialRoomCode = useCallback(() => {
+    setPendingRoomCode('');
+    if (typeof window !== 'undefined' && window.location.search.includes('sala=')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
   const openMotionLab = useCallback(() => {
     setShowMotionLab(true);
     if (typeof window !== 'undefined' && window.location.pathname !== '/dev/motion') {
@@ -170,12 +195,14 @@ export default function App() {
       {showMotionLab ? (
         <MotionStorybook onBack={closeMotionLab} />
       ) : (
-        <CareerProvider authSession={authSession}>
+        <CareerProvider key={authSession?.userId ?? 'anon'} authSession={authSession}>
           <CareerRouter
             onOpenMotionLab={openMotionLab}
             authSession={authSession}
             onAuthenticated={setAuthSession}
             onSignOut={handleSignOut}
+            initialRoomCode={pendingRoomCode}
+            onConsumeInitialRoomCode={handleConsumeInitialRoomCode}
           />
         </CareerProvider>
       )}

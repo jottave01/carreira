@@ -76,7 +76,7 @@ import {
   TacticsUpdatedPayload,
   realtimeService,
 } from '../services/realtimeService';
-import { isOnlineMode } from '../services/supabaseClient';
+import { getSupabaseClient, isOnlineMode, isSupabaseConfigured } from '../services/supabaseClient';
 import type { AuthSession } from '../services/authService';
 import { OnlineSyncClient } from '../online/syncClient';
 import {
@@ -95,12 +95,16 @@ import {
 } from '../online/liveMatchSync';
 import {
   MAX_CHAT_LENGTH,
+  claimClubOnline,
   closeDueAuctionOnline,
   commitTacticsOnline,
+  createCareerOnline,
+  extractRoomCode,
   fetchClubTacticsRevsOnline,
   fetchIncomingOffersOnline,
   fetchNewsIncrementalOnline,
   fetchRecentChatOnline,
+  joinCareerByCodeOnline,
   openAuctionOnline,
   placeBidOnline,
   respondIncomingOfferOnline,
@@ -202,8 +206,20 @@ export interface ToastItem {
   tipo: 'info' | 'sucesso' | 'alerta' | 'erro';
 }
 
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateRoomCode(length = 6): string {
+  let code = '';
+  for (let i = 0; i < length; i += 1) {
+    code += ROOM_CODE_ALPHABET[Math.floor(Math.random() * ROOM_CODE_ALPHABET.length)];
+  }
+  return code;
+}
+
 export function createDefaultConfig(overrides?: Partial<CareerConfig>): CareerConfig {
   const id = `br26_${Math.random().toString(36).slice(2, 8)}`;
+  const roomCode = overrides?.roomCode ?? generateRoomCode(6);
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://brasileirao2026.app';
   return {
     id,
     nome: 'Brasileirão 2026',
@@ -235,7 +251,8 @@ export function createDefaultConfig(overrides?: Partial<CareerConfig>): CareerCo
     multiplicadorTv: 1,
     multiplicadorPatrocinio: 1,
     criadoEm: Date.now(),
-    linkConvite: `${typeof window !== 'undefined' ? window.location.origin : 'https://brasileirao2026.app'}/?sala=${id}`,
+    roomCode,
+    linkConvite: `${origin}/?sala=${roomCode}`,
     ...overrides,
   };
 }
@@ -271,10 +288,9 @@ function buildFreshCareerState(
   const userId = authUser?.userId ?? 'user_admin_1';
   const resolvedUserName = authUser?.displayName || userName || 'Técnico Admin';
   const windowEnds = now + config.janelaInicialHoras * 3600_000;
-  const onlineMode = isOnlineMode();
 
-  // Simulated connected human friends in solo/local mode ONLY (online mode uses real Auth users)
-  const mockPeers: LobbyParticipant[] = [
+  // Strictly ONLY real creator in room participants — invited friends join via room code (zero random peers/bots)
+  const initialParticipants: LobbyParticipant[] = [
     {
       id: userId,
       nome: resolvedUserName,
@@ -287,43 +303,16 @@ function buildFreshCareerState(
     },
   ];
 
-  const peerTemplates = [
-    { id: 'peer_2', nome: 'Rafael Costa', cor: '#1D4ED8', ini: 'RC', club: 'palmeiras' },
-    { id: 'peer_3', nome: 'Camila Rocha', cor: '#B91C1C', ini: 'CR', club: 'botafogo' },
-    { id: 'peer_4', nome: 'Lucas Mendes', cor: '#9333EA', ini: 'LM', club: 'corinthians' },
-  ];
-
-  if (!onlineMode) {
-    for (let i = 0; i < Math.min(3, Math.max(0, config.numHumanos - 1)); i++) {
-      const t = peerTemplates[i];
-      const assigned = autoClaimClubId && t.club !== autoClaimClubId ? t.club : null;
-      mockPeers.push({
-        id: t.id,
-        nome: t.nome,
-        avatarCor: t.cor,
-        iniciais: t.ini,
-        isAdmin: false,
-        isOnline: true,
-        clubeId: assigned,
-        joinedAt: now + (i + 1) * 1500,
-      });
-    }
-  }
-
   const clubs = initialClubs.map((c) => {
     if (autoClaimClubId && c.id === autoClaimClubId) {
       return { ...c, ownerId: userId, ownerName: resolvedUserName };
-    }
-    const peerOwner = mockPeers.find((p) => p.clubeId === c.id);
-    if (peerOwner) {
-      return { ...c, ownerId: peerOwner.id, ownerName: peerOwner.nome };
     }
     return c;
   });
 
   const fixtures = generateBrasileiraoSchedule(clubs, config, 2026, windowEnds);
 
-  // Seed 1 active public auction with a realistic Série A market target (affordable for Brazilian clubs)
+  // Seed 1 active public auction only once career is active (keep lobby clean while friends join)
   const featuredMarketPlayer =
     marketPool.find((p) => p.overall >= 77 && p.overall <= 81 && p.valorMercado <= 65_000_000) ??
     marketPool[0];
@@ -340,20 +329,23 @@ function buildFreshCareerState(
     timestamp: now - 15 * 60_000,
   };
 
-  const initialAuctions: TransferAuction[] = [
-    {
-      id: `auc_${config.id}_${featuredMarketPlayer.id}`,
-      playerId: featuredMarketPlayer.id,
-      playerSnapshot: featuredMarketPlayer,
-      status: 'ativo',
-      abertoEm: now - 15 * 60_000,
-      encerraEm: now + config.duracaoLeilaoHoras * 3600_000 - 15 * 60_000,
-      extensoesAntiSnipe: 0,
-      lances: [seedBid],
-      lanceAtual: seedBid,
-      participantesClubIds: [botClub.id],
-    },
-  ];
+  const initialAuctions: TransferAuction[] =
+    initialPhase === 'lobby'
+      ? []
+      : [
+          {
+            id: `auc_${config.id}_${featuredMarketPlayer.id}`,
+            playerId: featuredMarketPlayer.id,
+            playerSnapshot: featuredMarketPlayer,
+            status: 'ativo',
+            abertoEm: now - 15 * 60_000,
+            encerraEm: now + config.duracaoLeilaoHoras * 3600_000 - 15 * 60_000,
+            extensoesAntiSnipe: 0,
+            lances: [seedBid],
+            lanceAtual: seedBid,
+            participantesClubIds: [botClub.id],
+          },
+        ];
 
   const claimedUserClub = autoClaimClubId ? clubs.find((c) => c.id === autoClaimClubId) : undefined;
   const initialIncomingOffers = claimedUserClub
@@ -373,39 +365,18 @@ function buildFreshCareerState(
     observerMode: false,
     currentUserId: userId,
     currentUserName: resolvedUserName,
-    participants: mockPeers,
-    chat: onlineMode
-      ? [
-          {
-            id: 'chat_sys_1',
-            senderId: 'system',
-            senderName: 'CBF 2026',
-            senderColor: '#166534',
-            texto: `Sala "${config.nome}" criada! Escolha seu clube na grade abaixo.`,
-            timestamp: now,
-            tipo: 'system',
-          },
-        ]
-      : [
-          {
-            id: 'chat_sys_1',
-            senderId: 'system',
-            senderName: 'CBF 2026',
-            senderColor: '#166534',
-            texto: `Sala "${config.nome}" criada! Escolha seu clube na grade abaixo.`,
-            timestamp: now,
-            tipo: 'system',
-          },
-          {
-            id: 'chat_peer_1',
-            senderId: 'peer_2',
-            senderName: 'Rafael Costa',
-            senderColor: '#1D4ED8',
-            texto: 'Bora! Quem vai tentar segurar a disputa pelo título esse ano?',
-            timestamp: now + 2000,
-            tipo: 'chat',
-          },
-        ],
+    participants: initialParticipants,
+    chat: [
+      {
+        id: 'chat_sys_1',
+        senderId: 'system',
+        senderName: 'CBF 2026',
+        senderColor: '#166534',
+        texto: `Sala "${config.nome}" criada! Compartilhe o código ${config.roomCode ?? config.id} e escolha seu clube.`,
+        timestamp: now,
+        tipo: 'system',
+      },
+    ],
     clubs: recomputeReservedCashFromAuctions(clubs, initialAuctions),
     players,
     marketPool,
@@ -518,7 +489,8 @@ interface CareerContextValue {
   goToWizard: () => void;
   goToEntry: () => void;
   exitCareerToMenu: () => Promise<void>;
-  createCareerFromWizard: (config: CareerConfig, userName: string) => void;
+  createCareerFromWizard: (config: CareerConfig, userName: string) => Promise<{ ok: boolean; error?: string }>;
+  joinCareerByCode: (codeInput: string, displayName?: string) => Promise<{ ok: boolean; error?: string }>;
   quickStartDemo: (clubId?: string) => void;
   resumeSavedCareer: () => Promise<void>;
   loadSavedCareerById: (careerId: string) => Promise<void>;
@@ -529,6 +501,7 @@ interface CareerContextValue {
   claimClub: (clubId: string) => { ok: boolean; error?: string };
   sendChatMessage: (text: string) => void;
   startCareerFromLobby: () => void;
+  enterActiveCareerFromLobby: () => void;
 
   // Club & Tactics Actions
   updateClubTactics: (
@@ -603,17 +576,10 @@ export const CareerProvider: React.FC<{
         ? { userId: authSession.userId, displayName: resolveSessionDisplayName(authSession) }
         : null;
     const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-    if (params?.get('autostart') === '1') {
+    if (!isOnlineMode() && params?.get('autostart') === '1') {
       return buildFreshCareerState(createDefaultConfig(), 'Técnico Admin', 'active', 'flamengo', authUser);
     }
-    // Synchronously restore active/lobby career immediately on boot so refreshing NEVER flashes Entry or restarts!
-    const instantSaved = dataRepository.loadCareerSync();
-    if (instantSaved && (instantSaved.phase === 'active' || instantSaved.phase === 'lobby')) {
-      const now = Date.now();
-      return instantSaved.phase === 'active' && instantSaved.clockNowMs < now
-        ? { ...instantSaved, clockNowMs: now }
-        : instantSaved;
-    }
+    // Always land on EntryScreen after login so users explicitly pick a room or enter via room code
     return buildFreshCareerState(createDefaultConfig(), 'Técnico Admin', 'entry', undefined, authUser);
   });
 
@@ -669,34 +635,10 @@ export const CareerProvider: React.FC<{
     audioService.playClick();
   }, []);
 
-  // Load persisted career list & reconcile with server/Supabase copy on mount (monotonic: NEVER rolls back!)
+  // Load only the authenticated user's career summaries on mount/account change (NEVER auto-jump out of entry screen!)
   useEffect(() => {
-    refreshSavedCareers();
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') return;
-
-    let cancelled = false;
-    dataRepository.loadCareer().then((saved) => {
-      if (cancelled || !saved) return;
-      setHasSavedCareer(true);
-      if (saved.phase === 'active' || saved.phase === 'lobby') {
-        setState((prev) => {
-          // If user already started/opened a DIFFERENT career before async load resolved, keep user's choice
-          if ((prev.phase === 'active' || prev.phase === 'lobby') && prev.config.id !== saved.config.id) {
-            return prev;
-          }
-          if (prev.phase === 'entry' || prev.phase === 'wizard') {
-            return saved;
-          }
-          // Same career: strictly keep the fresher/more progressed state without ever rolling back
-          return chooseFresherCareerState(prev, saved) ?? prev;
-        });
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshSavedCareers]);
+    void refreshSavedCareers();
+  }, [refreshSavedCareers, authSession?.userId]);
 
   // Sync light/dark class on <html>
   useEffect(() => {
@@ -1874,7 +1816,7 @@ export const CareerProvider: React.FC<{
   const exitCareerToMenu = useCallback(async () => {
     clearPendingSaveTimer();
     const snapshot = latestStateRef.current;
-    if (snapshot.phase === 'active' || snapshot.phase === 'lobby') {
+    if (!isOnlineMode() && (snapshot.phase === 'active' || snapshot.phase === 'lobby')) {
       await dataRepository.saveCareer(snapshot);
     }
     setShowAdminModal(false);
@@ -1882,25 +1824,160 @@ export const CareerProvider: React.FC<{
     setState((prev) => ({ ...prev, phase: 'entry' }));
     pushToast({
       titulo: 'Você saiu da carreira',
-      mensagem: 'Progresso salvo. Gerencie ou abra qualquer carreira criada na tela inicial.',
+      mensagem: 'Escolha outra sala ou entre com um código de sala na tela inicial.',
       tipo: 'info',
     });
   }, [clearPendingSaveTimer, refreshSavedCareers, pushToast]);
 
   const createCareerFromWizard = useCallback(
-    (config: CareerConfig, userName: string) => {
+    async (config: CareerConfig, userName: string): Promise<{ ok: boolean; error?: string }> => {
       clearPendingSaveTimer();
-      const authUser =
-        authSession && isOnlineMode()
-          ? { userId: authSession.userId, displayName: resolveSessionDisplayName(authSession) }
-          : null;
-      const fresh = buildFreshCareerState(config, userName, 'lobby', undefined, authUser);
+      const onlineUseSupabase =
+        isOnlineMode() || (isSupabaseConfigured() && authSession?.provider === 'supabase');
+
+      let resolvedAuth = authSession;
+      if (!resolvedAuth && onlineUseSupabase) {
+        const sb = getSupabaseClient();
+        const { data } = (await sb?.auth.getUser()) ?? { data: { user: null } };
+        if (data.user) {
+          const metaNick =
+            typeof data.user.user_metadata?.nickname === 'string' &&
+            data.user.user_metadata.nickname.trim()
+              ? data.user.user_metadata.nickname.trim()
+              : data.user.email?.split('@')[0] || 'Técnico';
+          resolvedAuth = {
+            userId: data.user.id,
+            email: data.user.email ?? '',
+            nickname: metaNick,
+            provider: 'supabase',
+            signedInAt: Date.now(),
+          };
+        }
+      }
+
+      const authUser = resolvedAuth
+        ? { userId: resolvedAuth.userId, displayName: userName.trim() || resolveSessionDisplayName(resolvedAuth) }
+        : null;
+      const roomCode = config.roomCode || generateRoomCode(6);
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://brasileirao2026.app';
+      const normalizedConfig: CareerConfig = {
+        ...config,
+        roomCode,
+        linkConvite: `${origin}/?sala=${roomCode}`,
+      };
+      const fresh = buildFreshCareerState(normalizedConfig, userName, 'lobby', undefined, authUser);
+
+      if (onlineUseSupabase) {
+        try {
+          const created = await createCareerOnline(fresh, userName.trim() || fresh.currentUserName);
+          const confirmedCode = created.roomCode || roomCode;
+          const syncedFresh: CareerState = {
+            ...fresh,
+            config: {
+              ...fresh.config,
+              roomCode: confirmedCode,
+              linkConvite: `${origin}/?sala=${confirmedCode}`,
+            },
+          };
+          dataRepository.saveCareerSync(syncedFresh);
+          setState(syncedFresh);
+          await refreshSavedCareers();
+          pushToast({
+            titulo: `Sala criada! Código: ${confirmedCode}`,
+            mensagem: 'Envie o código para seus amigos e escolha seu clube.',
+            tipo: 'sucesso',
+          });
+          audioService.playBidSuccess();
+          return { ok: true };
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'Não foi possível criar a sala no servidor.';
+          pushToast({ titulo: 'Erro ao criar sala', mensagem: message, tipo: 'erro' });
+          return { ok: false, error: message };
+        }
+      }
+
       setState(fresh);
-      dataRepository.saveCareer(fresh).then(refreshSavedCareers);
-      pushToast({ titulo: 'Carreira criada!', mensagem: 'Compartilhe o link da sala e escolha seu clube.', tipo: 'sucesso' });
+      await dataRepository.saveCareer(fresh);
+      await refreshSavedCareers();
+      pushToast({
+        titulo: `Sala criada! Código: ${roomCode}`,
+        mensagem: 'Compartilhe o código da sala e escolha seu clube.',
+        tipo: 'sucesso',
+      });
       audioService.playBidSuccess();
+      return { ok: true };
     },
     [clearPendingSaveTimer, pushToast, refreshSavedCareers, authSession]
+  );
+
+  const joinCareerByCode = useCallback(
+    async (codeInput: string, displayName?: string): Promise<{ ok: boolean; error?: string }> => {
+      const code = extractRoomCode(codeInput);
+      if (!code) {
+        return { ok: false, error: 'Informe o código da sala.' };
+      }
+      clearPendingSaveTimer();
+      const onlineUseSupabase =
+        isOnlineMode() || (isSupabaseConfigured() && authSession?.provider === 'supabase');
+
+      const fallbackName =
+        displayName?.trim() ||
+        (authSession ? resolveSessionDisplayName(authSession) : state.currentUserName || 'Técnico');
+
+      if (onlineUseSupabase) {
+        try {
+          const joined = await joinCareerByCodeOnline(code, fallbackName);
+          const loaded = await dataRepository.loadCareer(joined.careerId);
+          if (!loaded) {
+            const msg = 'Não foi possível carregar os dados da sala. Tente novamente.';
+            pushToast({ titulo: 'Erro ao entrar na sala', mensagem: msg, tipo: 'erro' });
+            return { ok: false, error: msg };
+          }
+          const myClub = loaded.clubs.find((c) => c.ownerId === loaded.currentUserId);
+          const targetPhase: CareerPhase =
+            loaded.phase === 'active' && !myClub ? 'lobby' : loaded.phase;
+          const now = Date.now();
+          const hydrated: CareerState = {
+            ...loaded,
+            phase: targetPhase,
+            clockNowMs: targetPhase === 'active' && loaded.clockNowMs < now ? now : loaded.clockNowMs,
+          };
+          setState(hydrated);
+          setActiveTabState('home');
+          await refreshSavedCareers();
+          pushToast({
+            titulo: `Sala ${hydrated.config.nome}`,
+            mensagem: myClub
+              ? `Você voltou ao comando do ${myClub.nomeCurto}.`
+              : 'Você entrou na sala! Escolha seu clube na grade.',
+            tipo: 'sucesso',
+          });
+          audioService.playBidSuccess();
+          return { ok: true };
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'Sala não encontrada ou indisponível.';
+          pushToast({ titulo: 'Não foi possível entrar', mensagem: message, tipo: 'alerta' });
+          return { ok: false, error: message };
+        }
+      }
+
+      const savedList = await dataRepository.listSavedCareers();
+      const match = savedList.find(
+        (c) =>
+          c.id.toLowerCase() === code.toLowerCase() ||
+          (c.roomCode && c.roomCode.toUpperCase() === code.toUpperCase())
+      );
+      if (match) {
+        await loadSavedCareerById(match.id);
+        return { ok: true };
+      }
+      const offlineMsg = 'Conecte o modo online (Supabase) para entrar na sala de amigos.';
+      pushToast({ titulo: 'Modo offline', mensagem: offlineMsg, tipo: 'alerta' });
+      return { ok: false, error: offlineMsg };
+    },
+    [clearPendingSaveTimer, authSession, state.currentUserName, refreshSavedCareers, pushToast]
   );
 
   const quickStartDemo = useCallback(
@@ -1924,7 +2001,7 @@ export const CareerProvider: React.FC<{
         // ignore
       }
     },
-    [clearPendingSaveTimer, pushToast, refreshSavedCareers]
+    [clearPendingSaveTimer, authSession, pushToast, refreshSavedCareers]
   );
 
   const resumeSavedCareer = useCallback(async () => {
@@ -1932,10 +2009,12 @@ export const CareerProvider: React.FC<{
     const saved = await dataRepository.loadCareer();
     if (saved) {
       const now = Date.now();
+      const myClub = saved.clubs.find((c) => c.ownerId === saved.currentUserId);
+      const targetPhase: CareerPhase = saved.phase === 'active' && !myClub ? 'lobby' : saved.phase;
       const synced =
-        saved.phase === 'active' && saved.clockNowMs < now
-          ? { ...saved, clockNowMs: now }
-          : saved;
+        targetPhase === 'active' && saved.clockNowMs < now
+          ? { ...saved, phase: targetPhase, clockNowMs: now }
+          : { ...saved, phase: targetPhase };
       setState(synced);
       setActiveTabState('home');
       pushToast({ titulo: 'Carreira restaurada', mensagem: saved.config.nome, tipo: 'info' });
@@ -1945,22 +2024,29 @@ export const CareerProvider: React.FC<{
   const loadSavedCareerById = useCallback(
     async (careerId: string) => {
       clearPendingSaveTimer();
-      // Save current active career before switching to another career so zero progress or transfers are lost
       const current = latestStateRef.current;
-      if ((current.phase === 'active' || current.phase === 'lobby') && current.config.id !== careerId) {
+      if (!isOnlineMode() && (current.phase === 'active' || current.phase === 'lobby') && current.config.id !== careerId) {
         await dataRepository.saveCareer(current);
       }
       const saved = await dataRepository.loadCareer(careerId);
       if (saved) {
         const now = Date.now();
+        const myClub = saved.clubs.find((c) => c.ownerId === saved.currentUserId);
+        const targetPhase: CareerPhase = saved.phase === 'active' && !myClub ? 'lobby' : saved.phase;
         const synced =
-          saved.phase === 'active' && saved.clockNowMs < now
-            ? { ...saved, clockNowMs: now }
-            : saved;
+          targetPhase === 'active' && saved.clockNowMs < now
+            ? { ...saved, phase: targetPhase, clockNowMs: now }
+            : { ...saved, phase: targetPhase };
         setState(synced);
         setShowAdminModal(false);
         setActiveTabState('home');
         pushToast({ titulo: 'Carreira carregada', mensagem: saved.config.nome, tipo: 'sucesso' });
+      } else {
+        pushToast({
+          titulo: 'Carreira indisponível',
+          mensagem: 'Você não tem acesso a esta carreira ou ela foi removida.',
+          tipo: 'alerta',
+        });
       }
     },
     [clearPendingSaveTimer, pushToast]
@@ -1974,10 +2060,16 @@ export const CareerProvider: React.FC<{
           message: 'Saia da carreira atual antes de excluí-la.',
         };
       }
-      await dataRepository.deleteCareer(careerId);
-      await refreshSavedCareers();
-      pushToast({ titulo: 'Carreira excluída', mensagem: 'A carreira selecionada foi removida.', tipo: 'info' });
-      return { ok: true, message: 'Carreira excluída com sucesso.' };
+      try {
+        await dataRepository.deleteCareer(careerId);
+        await refreshSavedCareers();
+        pushToast({ titulo: 'Carreira excluída', mensagem: 'A carreira selecionada foi removida.', tipo: 'info' });
+        return { ok: true, message: 'Carreira excluída com sucesso.' };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Não foi possível excluir a carreira.';
+        pushToast({ titulo: 'Erro ao excluir', mensagem: message, tipo: 'erro' });
+        return { ok: false, message };
+      }
     },
     [state.phase, state.config.id, refreshSavedCareers, pushToast]
   );
@@ -1990,6 +2082,9 @@ export const CareerProvider: React.FC<{
         return { ok: false, error: `Clube já escolhido por ${target.ownerName}.` };
       }
 
+      const careerId = state.config.id;
+      const actorName = state.currentUserName;
+
       setState((prev) => {
         const clubs = prev.clubs.map((c) => {
           if (c.ownerId === prev.currentUserId && c.id !== clubId) {
@@ -2001,14 +2096,29 @@ export const CareerProvider: React.FC<{
           return c;
         });
 
-        const participants = prev.participants.map((p) =>
-          p.id === prev.currentUserId ? { ...p, clubeId: clubId } : p
-        );
+        const hasParticipant = prev.participants.some((p) => p.id === prev.currentUserId);
+        const participants = hasParticipant
+          ? prev.participants.map((p) =>
+              p.id === prev.currentUserId ? { ...p, clubeId: clubId } : p
+            )
+          : [
+              ...prev.participants,
+              {
+                id: prev.currentUserId,
+                nome: prev.currentUserName,
+                avatarCor: '#166534',
+                iniciais: prev.currentUserName.slice(0, 2).toUpperCase(),
+                isAdmin: false,
+                isOnline: true,
+                clubeId: clubId,
+                joinedAt: Date.now(),
+              },
+            ];
 
         const chat: ChatMessage[] = [
           ...prev.chat,
           {
-            id: `chat_claim_${Date.now()}`,
+            id: `chat_claim_local_${Date.now()}`,
             senderId: 'system',
             senderName: 'Sala',
             senderColor: target.corPrimaria,
@@ -2021,11 +2131,29 @@ export const CareerProvider: React.FC<{
         return { ...prev, clubs, participants, chat };
       });
 
-      realtimeService.publish('club_claimed', { clubId, ownerName: state.currentUserName });
+      if (isOnlineMode()) {
+        void claimClubOnline(careerId, clubId, actorName)
+          .then(() => {
+            void syncClientRef.current?.catchUp();
+          })
+          .catch(async (err) => {
+            pushToast({
+              titulo: 'Falha ao escolher clube',
+              mensagem: err instanceof Error ? err.message : 'Este clube não está mais disponível.',
+              tipo: 'erro',
+            });
+            const reloaded = await dataRepository.loadCareer(careerId);
+            if (reloaded) {
+              setState(reloaded);
+            }
+          });
+      } else {
+        realtimeService.publish('club_claimed', { clubId, ownerName: actorName });
+      }
       audioService.playBidSuccess();
       return { ok: true };
     },
-    [state.clubs, state.currentUserId, state.currentUserName]
+    [state.clubs, state.currentUserId, state.currentUserName, state.config.id, pushToast]
   );
 
   const sendChatMessage = useCallback(
@@ -2070,6 +2198,15 @@ export const CareerProvider: React.FC<{
   );
 
   const startCareerFromLobby = useCallback(() => {
+    const me = state.participants.find((p) => p.id === state.currentUserId);
+    if (me && !me.isAdmin) {
+      pushToast({
+        titulo: 'Apenas o Administrador',
+        mensagem: 'Aguarde o administrador iniciar a carreira para todos da sala.',
+        tipo: 'alerta',
+      });
+      return;
+    }
     if (!userClub) {
       pushToast({ titulo: 'Escolha um clube', mensagem: 'Selecione seu clube antes de iniciar a carreira.', tipo: 'alerta' });
       return;
@@ -2078,6 +2215,7 @@ export const CareerProvider: React.FC<{
       const careerId = latestStateRef.current.config.id;
       void startCareerPhaseOnline(careerId)
         .then(() => {
+          setState((prev) => ({ ...prev, phase: 'active' }));
           setActiveTabState('home');
           audioService.playWhistle(true);
           pushToast({
@@ -2097,19 +2235,8 @@ export const CareerProvider: React.FC<{
       return;
     }
     setState((prev) => {
-      // Assign unclaimed peer humans automatically to free clubs so lobby feels alive
-      const taken = new Set(prev.clubs.filter((c) => c.ownerId).map((c) => c.id));
-      let updatedClubs = [...prev.clubs];
-      const updatedParticipants = prev.participants.map((p) => {
-        if (p.clubeId) return p;
-        const free = updatedClubs.find((c) => !taken.has(c.id));
-        if (!free) return p;
-        taken.add(free.id);
-        updatedClubs = updatedClubs.map((c) =>
-          c.id === free.id ? { ...c, ownerId: p.id, ownerName: p.nome } : c
-        );
-        return { ...p, clubeId: free.id };
-      });
+      const updatedClubs = prev.clubs;
+      const updatedParticipants = prev.participants;
 
       const humanClubs = updatedClubs.filter((c) => c.ownerId !== null);
       const existingOffers = prev.incomingOffers ?? [];
@@ -2169,6 +2296,25 @@ export const CareerProvider: React.FC<{
     setActiveTabState('home');
     audioService.playWhistle(true);
     pushToast({ titulo: 'Carreira iniciada!', mensagem: `Boa sorte no comando do ${userClub.nomeCurto}!`, tipo: 'sucesso' });
+  }, [userClub, state.participants, state.currentUserId, pushToast]);
+
+  const enterActiveCareerFromLobby = useCallback(() => {
+    if (!userClub) {
+      pushToast({
+        titulo: 'Escolha um clube',
+        mensagem: 'Selecione um clube disponível antes de entrar no campeonato.',
+        tipo: 'alerta',
+      });
+      return;
+    }
+    setState((prev) => ({ ...prev, phase: 'active' }));
+    setActiveTabState('home');
+    audioService.playWhistle(true);
+    pushToast({
+      titulo: 'Bem-vindo ao campeonato!',
+      mensagem: `Assumiu o comando do ${userClub.nomeCurto}.`,
+      tipo: 'sucesso',
+    });
   }, [userClub, pushToast]);
 
   const tacticsSyncTimerRef = useRef<number | null>(null);
@@ -3913,6 +4059,7 @@ export const CareerProvider: React.FC<{
       goToEntry,
       exitCareerToMenu,
       createCareerFromWizard,
+      joinCareerByCode,
       quickStartDemo,
       resumeSavedCareer,
       loadSavedCareerById,
@@ -3921,6 +4068,7 @@ export const CareerProvider: React.FC<{
       claimClub,
       sendChatMessage,
       startCareerFromLobby,
+      enterActiveCareerFromLobby,
       updateClubTactics,
       autoLineupClub,
       syncClubTactics,
@@ -3980,6 +4128,7 @@ export const CareerProvider: React.FC<{
       goToEntry,
       exitCareerToMenu,
       createCareerFromWizard,
+      joinCareerByCode,
       quickStartDemo,
       resumeSavedCareer,
       loadSavedCareerById,
@@ -3988,6 +4137,7 @@ export const CareerProvider: React.FC<{
       claimClub,
       sendChatMessage,
       startCareerFromLobby,
+      enterActiveCareerFromLobby,
       updateClubTactics,
       autoLineupClub,
       syncClubTactics,
